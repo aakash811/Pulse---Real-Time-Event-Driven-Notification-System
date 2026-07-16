@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Pulse Test Client</title>
+  <style>
+    body { font-family: monospace; max-width: 800px; margin: 2rem auto; }
+    #log { background: #f4f4f4; padding: 1rem; height: 400px; overflow-y: scroll; }
+    .msg { margin: 4px 0; }
+    .sent { color: #666; }
+    .recv { color: #006600; }
+    .sys { color: #000066; }
+    .err { color: #cc0000; }
+  </style>
+</head>
+<body>
+  <h1>Pulse WebSocket Test Client</h1>
+  <div>
+    <label>JWT Token: <input id="token" type="text" size="80" value="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJ1c2VyMSIsImlhdCI6MTc4NDIwNTczNX0.TQEd62O_wf6F-n2OVdOIhLRqZK6grKuovc8824mdWnY"></label><br>
+    <label>Target URL: <input id="url" type="text" size="80" value="ws://localhost:3001/ws"></label>
+    <button onclick="connect()">Connect</button>
+    <button onclick="disconnect()">Disconnect</button>
+  </div>
+  <div style="margin-top: 1rem;">
+    <input id="channel" type="text" placeholder="channel" value="user:user1">
+    <input id="payload" type="text" placeholder='{"text":"hello"}' value='{"text":"hello"}'>
+    <button onclick="subscribe()">Subscribe</button>
+    <button onclick="publishEvent()">Publish Event</button>
+  </div>
+  <h3>Log</h3>
+  <div id="log"></div>
+
+  <script>
+    let ws = null
+    const logEl = document.getElementById('log')
+
+    function log(msg, cls = '') {
+      const div = document.createElement('div')
+      div.className = 'msg ' + cls
+      div.textContent = new Date().toISOString() + ' ' + msg
+      logEl.appendChild(div)
+      logEl.scrollTop = logEl.scrollHeight
+    }
+
+    function connect() {
+      const token = document.getElementById('token').value
+      const baseUrl = document.getElementById('url').value
+      const url = baseUrl + (baseUrl.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)
+      
+      log('Connecting to: ' + url, 'sys')
+      ws = new WebSocket(url)
+      
+      ws.onopen = () => {
+        log('WebSocket opened', 'sys')
+      }
+      
+      ws.onmessage = (e) => {
+        log('RECV: ' + e.data, 'recv')
+      }
+      
+      ws.onerror = (e) => {
+        log('ERROR: ' + JSON.stringify(e, null, 2), 'err')
+      }
+      
+      ws.onclose = (e) => {
+        let reason = e.reason || 'No reason'
+        if (!reason && e.code === 1006) reason = 'Connection closed abnormally (no close frame received)'
+        log('Closed: code=' + e.code + ' reason=' + reason + ' wasClean=' + e.wasClean, 'sys')
+      }
+    }
+
+    function disconnect() {
+      if (ws) {
+        log('Disconnecting...', 'sys')
+        ws.close(1000, 'client disconnect')
+      } else {
+        log('Not connected', 'sys')
+      }
+    }
+
+    function subscribe() {
+      const channel = document.getElementById('channel').value
+      if (!ws || ws.readyState !== 1) {
+        log('Not connected (readyState=' + (ws ? ws.readyState : 'null') + ')', 'err')
+        return
+      }
+      ws.send(JSON.stringify({ type: 'subscribe', channel }))
+      log('SENT: subscribe ' + channel, 'sent')
+    }
+
+    function publishEvent() {
+      const channel = document.getElementById('channel').value
+      const payload = JSON.parse(document.getElementById('payload').value || '{}')
+      if (!ws || ws.readyState !== 1) {
+        log('Not connected (readyState=' + (ws ? ws.readyState : 'null') + ')', 'err')
+        return
+      }
+      ws.send(JSON.stringify({ type: 'publish', channel, payload }))
+      log('SENT: publish ' + channel + ' payload=' + JSON.stringify(payload), 'sent')
+    }
+  </script>
+</body>
+</html>
