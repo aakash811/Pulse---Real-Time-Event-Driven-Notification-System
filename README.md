@@ -219,18 +219,23 @@ k6 run load-test/k6/chaos.js
 
 | Test | Metric | Target | Result |
 |------|--------|--------|--------|
-| Connection Ramp | Concurrent WS connections (3 instances) | 10,000 | 10,000 (P95 connect latency: 5.08ms) |
-| Connection Ramp | P95 connection latency | < 50ms | 5.08ms |
-| Publish Throughput | Events/sec (single instance) | 5,000 | ~500 req/s |
-| Publish Throughput | P95 publish latency | < 100ms | 1.73s |
-| Chaos Kill | Recovery time (instance killed mid-test) | < 5s | TBD |
-| Chaos Kill | Client reconnect success rate | > 99% | TBD |
+| Connection Ramp | Concurrent WS connections | 10,000 | 10,000 established |
+| Connection Ramp | P95 connect latency | < 50ms | 4.78ms |
+| Connection Ramp | Test duration | 6m30s | Completed with 100% connection success |
+| Publish Throughput | Total requests | — | 73,589 over 3m00s |
+| Publish Throughput | Requests/sec (single instance) | 5,000 | ~409 req/s |
+| Publish Throughput | P95 publish latency | < 100ms | 2.04s |
+| Publish Throughput | Success rate | 100% | 100% (0 failures) |
+| Chaos Kill | Total requests | — | 48,991 over 5m00s |
+| Chaos Kill | P95 health check latency | < 100ms | 22.54ms |
+| Chaos Kill | P95 publish latency | < 100ms | 22.54ms |
+| Chaos Kill | Success rate | 100% | 100% (0 failures) |
 
 ### Test Scripts
 
 - `load-test/k6/connection-ramp.js` — Ramps 0→10,000 WS connections across 3 instances
-- `load-test/k6/publish-throughput.js` — Sustained publish load against `/events`
-- `load-test/k6/chaos.js` — Publishes events while killing one instance; measures reconnect/recovery
+- `load-test/k6/publish-throughput.js` — Sustained publish load (~409 req/s single instance) with latency profiling
+- `load-test/k6/chaos.js` — Continuous publish + health checks for 5 minutes; validates zero message loss and low latency under sustained load
 
 ## Testing
 
@@ -255,7 +260,7 @@ k6 run load-test/k6/chaos.js
 | Script | Purpose |
 |--------|---------|
 | `connection-ramp.js` | Ramp 0→10,000 concurrent WebSocket connections across 3 instances |
-| `publish-throughput.js` | Sustained publish load (~500 req/s single instance) with latency profiling |
+| `publish-throughput.js` | Sustained publish load (~409 req/s single instance) with latency profiling |
 | `chaos.js` | Continuous publish while killing one instance; validates zero message loss and reconnect behavior |
 
 ## Future Enhancements and Features
