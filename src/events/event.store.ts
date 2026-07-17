@@ -14,6 +14,16 @@ pool.on('error', (err) => {
   logger.error({ err: err.message }, 'Postgres pool error')
 })
 
+function rowToEvent(row: Record<string, unknown>, fallbackTargetUserId?: string): Event {
+  return {
+    eventId: row.event_id as string,
+    channel: row.channel as string,
+    payload: row.payload,
+    createdAt: row.created_at as Date,
+    targetUserId: (row.target_user_id as string) || fallbackTargetUserId
+  }
+}
+
 export async function initEventStore(): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS events (
@@ -21,7 +31,8 @@ export async function initEventStore(): Promise<void> {
       channel TEXT NOT NULL,
       event_id TEXT NOT NULL,
       payload JSONB NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      target_user_id TEXT
     )
   `)
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_events_channel_event_id ON events(channel, event_id)`)
@@ -31,51 +42,23 @@ export async function initEventStore(): Promise<void> {
 
 export async function insertEvent(event: Omit<Event, 'createdAt'> & { createdAt?: Date }): Promise<Event> {
   const result = await pool.query(
-    'INSERT INTO events (channel, event_id, payload, created_at) VALUES ($1, $2, $3, $4) RETURNING *',
-    [event.channel, event.eventId, JSON.stringify(event.payload), event.createdAt || new Date()]
+    'INSERT INTO events (channel, event_id, payload, created_at, target_user_id) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+    [event.channel, event.eventId, JSON.stringify(event.payload), event.createdAt || new Date(), event.targetUserId || null]
   )
   logger.debug({ eventId: event.eventId, channel: event.channel }, 'Event persisted')
-  return {
-    eventId: result.rows[0].event_id,
-    channel: result.rows[0].channel,
-    payload: result.rows[0].payload,
-    createdAt: result.rows[0].created_at,
-    targetUserId: event.targetUserId
-  }
+  return rowToEvent(result.rows[0])
 }
 
 export async function getEventsSince(
   channel: string,
   lastEventId: string,
   limit: number = config.backfillMaxEvents
-): Promise<Event[]> {
+): Promise<{ events: Event[]; truncated: boolean }> {
   const result = await pool.query(
     `SELECT * FROM events WHERE channel = $1 AND event_id > $2 ORDER BY event_id ASC LIMIT $3`,
-    [channel, lastEventId, limit]
+    [channel, lastEventId, limit + 1]
   )
-  return result.rows.map((row) => ({
-    eventId: row.event_id,
-    channel: row.channel,
-    payload: row.payload,
-    createdAt: row.created_at,
-    targetUserId: row.target_user_id
-  }))
-}
-
-export async function getEventsSinceTimestamp(
-  channel: string,
-  since: Date,
-  limit: number = config.backfillMaxEvents
-): Promise<Event[]> {
-  const result = await pool.query(
-    `SELECT * FROM events WHERE channel = $1 AND created_at > $2 ORDER BY event_id ASC LIMIT $3`,
-    [channel, since, limit]
-  )
-  return result.rows.map((row) => ({
-    eventId: row.event_id,
-    channel: row.channel,
-    payload: row.payload,
-    createdAt: row.created_at,
-    targetUserId: row.target_user_id
-  }))
+  const truncated = result.rows.length > limit
+  const events = truncated ? result.rows.slice(0, limit).map((row) => rowToEvent(row)) : result.rows.map((row) => rowToEvent(row))
+  return { events, truncated }
 }

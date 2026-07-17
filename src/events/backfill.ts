@@ -11,8 +11,8 @@ export async function backfillEvents(
   lastEventId: string
 ): Promise<void> {
   try {
-    const events = await getEventsSince(channel, lastEventId, config.backfillMaxEvents)
-    logger.info({ connectionId: connection.connectionId, channel, count: events.length }, 'Backfilling events')
+    const { events, truncated } = await getEventsSince(channel, lastEventId, config.backfillMaxEvents)
+    logger.info({ connectionId: connection.connectionId, channel, count: events.length, truncated }, 'Backfilling events')
 
     for (const event of events) {
       if (!connection.isOpen()) {
@@ -24,9 +24,14 @@ export async function backfillEvents(
     }
 
     if (events.length > 0) {
-      connection.send({ type: 'backfill_complete', lastEventId: events[events.length - 1].eventId })
+      connection.send({
+        type: 'backfill_complete',
+        lastEventId: events[events.length - 1].eventId,
+        truncated,
+        oldestAvailableEventId: truncated ? events[0].eventId : undefined
+      })
     } else {
-      connection.send({ type: 'backfill_complete', lastEventId })
+      connection.send({ type: 'backfill_complete', lastEventId, truncated: false })
     }
   } catch (err) {
     logger.error({ connectionId: connection.connectionId, err: (err as Error).message }, 'Backfill failed')

@@ -39,7 +39,3 @@ export function getEventSeqKey(channel: string): string {
 export function getPresenceKey(userId: string): string {
   return `presence:${userId}`
 }
-
-export function getFallbackQueueKey(): string {
-  return 'fallback:queue'
-}

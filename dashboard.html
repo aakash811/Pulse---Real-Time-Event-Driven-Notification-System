@@ -1,0 +1,523 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Pulse Dashboard</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 20px;
+        background: #f5f5f5;
+      }
+      h1 {
+        text-align: center;
+        color: #333;
+      }
+      .container {
+        display: flex;
+        gap: 20px;
+        flex-wrap: wrap;
+      }
+      .instance {
+        flex: 1;
+        min-width: 400px;
+        background: white;
+        border-radius: 8px;
+        padding: 20px;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+      }
+      .instance h2 {
+        margin-top: 0;
+        color: #444;
+        border-bottom: 2px solid #007acc;
+        padding-bottom: 10px;
+      }
+      .instance-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 15px;
+      }
+      .status {
+        padding: 4px 12px;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: bold;
+      }
+      .status.connected {
+        background: #d4edda;
+        color: #155724;
+      }
+      .status.disconnected {
+        background: #f8d7da;
+        color: #721c24;
+      }
+      .controls {
+        margin-bottom: 15px;
+      }
+      .controls label {
+        display: block;
+        margin-bottom: 5px;
+        font-weight: bold;
+        font-size: 14px;
+      }
+      .controls input,
+      .controls select {
+        width: 100%;
+        padding: 8px;
+        margin-bottom: 10px;
+        border: 1px solid #ddd;
+        border-radius: 4px;
+      }
+      .controls button {
+        padding: 8px 16px;
+        margin-right: 5px;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 14px;
+      }
+      .btn-primary {
+        background: #007acc;
+        color: white;
+      }
+      .btn-primary:hover {
+        background: #005a9e;
+      }
+      .btn-secondary {
+        background: #6c757d;
+        color: white;
+      }
+      .btn-secondary:hover {
+        background: #545b62;
+      }
+      .btn-danger {
+        background: #dc3545;
+        color: white;
+      }
+      .btn-danger:hover {
+        background: #c82333;
+      }
+      .log {
+        background: #f4f4f4;
+        padding: 10px;
+        height: 300px;
+        overflow-y: scroll;
+        border-radius: 4px;
+        font-family: "Courier New", monospace;
+        font-size: 12px;
+      }
+      .log-entry {
+        margin: 2px 0;
+        padding: 2px 0;
+        border-bottom: 1px solid #e0e0e0;
+      }
+      .log-entry.sent {
+        color: #666;
+      }
+      .log-entry.recv {
+        color: #006600;
+      }
+      .log-entry.sys {
+        color: #000066;
+      }
+      .log-entry.err {
+        color: #cc0000;
+      }
+      .cross-publish {
+        background: #fff3cd;
+        padding: 10px;
+        border-radius: 4px;
+        margin-bottom: 15px;
+        border: 1px solid #ffc107;
+      }
+      .cross-publish h3 {
+        margin-top: 0;
+        font-size: 16px;
+      }
+      .demo-section {
+        background: #e7f3ff;
+        padding: 10px;
+        border-radius: 4px;
+        margin-bottom: 15px;
+        border: 1px solid #007acc;
+      }
+      .demo-section h3 {
+        margin-top: 0;
+        font-size: 16px;
+        color: #004085;
+      }
+      .event-type {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 11px;
+        font-weight: bold;
+        margin-right: 5px;
+      }
+      .event-type.order {
+        background: #d1ecf1;
+        color: #0c5460;
+      }
+      .event-type.payment {
+        background: #d4edda;
+        color: #155724;
+      }
+      .event-type.mention {
+        background: #fff3cd;
+        color: #856404;
+      }
+      .event-type.system {
+        background: #f8d7da;
+        color: #721c24;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Pulse Dashboard — Real-Time Notification Service</h1>
+
+    <div class="demo-section">
+      <h3>📢 Notification Demos</h3>
+      <div style="margin-bottom: 10px">
+        <label><strong>Event Type:</strong></label>
+        <select id="eventType" onchange="updateEventTemplate()">
+          <option value="order">Order Update</option>
+          <option value="payment">Payment Received</option>
+          <option value="mention">Mention</option>
+          <option value="system">System Alert</option>
+        </select>
+      </div>
+      <div style="margin-bottom: 10px">
+        <label
+          >Target User ID:
+          <input
+            id="targetUserId"
+            value="user1"
+            style="padding: 6px; width: 200px"
+        /></label>
+        <label
+          >Message:
+          <input
+            id="publishMessage"
+            value='{"orderId":"ORD-123","status":"shipped"}'
+            style="padding: 6px; width: 400px"
+        /></label>
+        <label
+          >Channel:
+          <input
+            id="publishChannel"
+            value="user:user1"
+            style="padding: 6px; width: 250px"
+        /></label>
+      </div>
+      <button class="btn-primary" onclick="publishFromApp2()">
+        Publish via App2 (Instance B)
+      </button>
+      <button class="btn-secondary" onclick="publishFromApp1()">
+        Publish via App1 (Instance A)
+      </button>
+      <button class="btn-secondary" onclick="publishTopic()">
+        Publish Topic Event
+      </button>
+      <div id="publishResult" style="margin-top: 8px; font-size: 14px"></div>
+    </div>
+
+    <div class="container">
+      <div class="instance">
+        <div class="instance-header">
+          <h2>Instance A (Port 3001)</h2>
+          <span id="status1" class="status disconnected">Disconnected</span>
+        </div>
+        <div class="controls">
+          <label>JWT Token:</label>
+          <input
+            id="token1"
+            type="text"
+            value="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJ1c2VyMSIsImlhdCI6MTc4NDIwNTczNX0.TQEd62O_wf6F-n2OVdOIhLRqZK6grKuovc8824mdWnY"
+            style="font-size: 11px"
+          />
+          <button class="btn-primary" onclick="connect(1)">Connect</button>
+          <button class="btn-danger" onclick="disconnect(1)">Disconnect</button>
+          <button class="btn-secondary" onclick="clearLog(1)">Clear Log</button>
+        </div>
+        <div class="controls">
+          <label>Channel:</label>
+          <input id="channel1" type="text" value="user:user1" />
+          <button class="btn-secondary" onclick="subscribe(1)">
+            Subscribe User
+          </button>
+          <button class="btn-secondary" onclick="subscribeTopic(1)">
+            Subscribe Topic
+          </button>
+        </div>
+        <div id="log1" class="log"></div>
+      </div>
+
+      <div class="instance">
+        <div class="instance-header">
+          <h2>Instance B (Port 3002)</h2>
+          <span id="status2" class="status disconnected">Disconnected</span>
+        </div>
+        <div class="controls">
+          <label>JWT Token:</label>
+          <input
+            id="token2"
+            type="text"
+            value="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJ1c2VyMSIsImlhdCI6MTc4NDIwNTczNX0.TQEd62O_wf6F-n2OVdOIhLRqZK6grKuovc8824mdWnY"
+            style="font-size: 11px"
+          />
+          <button class="btn-primary" onclick="connect(2)">Connect</button>
+          <button class="btn-danger" onclick="disconnect(2)">Disconnect</button>
+          <button class="btn-secondary" onclick="clearLog(2)">Clear Log</button>
+        </div>
+        <div class="controls">
+          <label>Channel:</label>
+          <input id="channel2" type="text" value="user:user1" />
+          <button class="btn-secondary" onclick="subscribe(2)">
+            Subscribe User
+          </button>
+          <button class="btn-secondary" onclick="subscribeTopic(2)">
+            Subscribe Topic
+          </button>
+        </div>
+        <div id="log2" class="log"></div>
+      </div>
+    </div>
+
+    <script>
+      const connections = { 1: null, 2: null };
+      const lastEventIds = { 1: "", 2: "" };
+      const API_KEY = "dev-publish-key";
+      const eventTemplates = {
+        order: {
+          channel: "user:user1",
+          payload: { orderId: "ORD-123", status: "shipped" },
+        },
+        payment: {
+          channel: "user:user1",
+          payload: { amount: 99.99, currency: "USD", transactionId: "TXN-456" },
+        },
+        mention: {
+          channel: "user:user1",
+          payload: { from: "user2", message: "Hey, check this out!" },
+        },
+        system: {
+          channel: "user:user1",
+          payload: {
+            alert: "System maintenance in 1 hour",
+            severity: "warning",
+          },
+        },
+      };
+
+      function updateEventTemplate() {
+        const type = document.getElementById("eventType").value;
+        const template = eventTemplates[type];
+        document.getElementById("publishChannel").value = template.channel;
+        document.getElementById("publishMessage").value = JSON.stringify(
+          template.payload,
+        );
+      }
+
+      function log(instanceId, msg, type = "sys") {
+        const logEl = document.getElementById("log" + instanceId);
+        const div = document.createElement("div");
+        div.className = "log-entry " + type;
+        div.textContent = new Date().toISOString() + " " + msg;
+        logEl.appendChild(div);
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function updateStatus(instanceId, connected) {
+        const statusEl = document.getElementById("status" + instanceId);
+        statusEl.textContent = connected ? "Connected" : "Disconnected";
+        statusEl.className =
+          "status " + (connected ? "connected" : "disconnected");
+      }
+
+      function connect(instanceId) {
+        const port = instanceId === 1 ? 3001 : 3002;
+        const token = document.getElementById("token" + instanceId).value;
+        const url = "ws://localhost:" + port + "/ws";
+
+        log(instanceId, "Connecting to " + url + "...", "sys");
+        const ws = new WebSocket(url);
+        connections[instanceId] = ws;
+
+        ws.onopen = () => {
+          log(instanceId, "WebSocket opened, sending auth...", "sys");
+          const authMsg = { type: "auth", token };
+          if (lastEventIds[instanceId]) {
+            authMsg.lastEventId = lastEventIds[instanceId];
+          }
+          ws.send(JSON.stringify(authMsg));
+        };
+
+        ws.onmessage = (e) => {
+          const data = JSON.parse(e.data);
+          if (data.type === "connected") {
+            log(instanceId, "AUTHENTICATED as " + data.instanceId, "sys");
+            updateStatus(instanceId, true);
+          } else if (data.type === "backfill") {
+            log(instanceId, "BACKFILL: " + JSON.stringify(data.event), "recv");
+            lastEventIds[instanceId] = data.event.eventId;
+          } else if (data.type === "backfill_complete") {
+            log(
+              instanceId,
+              "Backfill complete, lastEventId=" + data.lastEventId,
+              "sys",
+            );
+            lastEventIds[instanceId] = data.lastEventId;
+          } else {
+            log(instanceId, "RECV: " + e.data, "recv");
+            if (data.eventId) {
+              lastEventIds[instanceId] = data.eventId;
+            }
+          }
+        };
+
+        ws.onerror = (e) => {
+          log(instanceId, "ERROR: " + JSON.stringify(e), "err");
+        };
+
+        ws.onclose = (e) => {
+          log(
+            instanceId,
+            "Closed: code=" + e.code + " wasClean=" + e.wasClean,
+            "sys",
+          );
+          updateStatus(instanceId, false);
+          connections[instanceId] = null;
+        };
+      }
+
+      function disconnect(instanceId) {
+        if (connections[instanceId]) {
+          log(instanceId, "Disconnecting...", "sys");
+          connections[instanceId].close(1000, "client disconnect");
+        }
+      }
+
+      function subscribe(instanceId) {
+        const channel = document.getElementById("channel" + instanceId).value;
+        if (
+          !connections[instanceId] ||
+          connections[instanceId].readyState !== 1
+        ) {
+          log(instanceId, "Not connected", "err");
+          return;
+        }
+        connections[instanceId].send(
+          JSON.stringify({ type: "subscribe", channel }),
+        );
+        log(instanceId, "SENT: subscribe " + channel, "sent");
+      }
+
+      function subscribeTopic(instanceId) {
+        const topic = prompt("Enter topic name (e.g., order:123):");
+        if (!topic) return;
+        const channel = "topic:" + topic;
+        if (
+          !connections[instanceId] ||
+          connections[instanceId].readyState !== 1
+        ) {
+          log(instanceId, "Not connected", "err");
+          return;
+        }
+        connections[instanceId].send(
+          JSON.stringify({ type: "subscribe", channel }),
+        );
+        document.getElementById("channel" + instanceId).value = channel;
+        log(instanceId, "SENT: subscribe topic " + channel, "sent");
+      }
+
+      async function publishFromApp2() {
+        const targetUserId = document.getElementById("targetUserId").value;
+        const payload = JSON.parse(
+          document.getElementById("publishMessage").value || "{}",
+        );
+        const channel = document.getElementById("publishChannel").value;
+        const resultEl = document.getElementById("publishResult");
+
+        try {
+          const res = await fetch("http://localhost:3002/events", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Publish-Key": API_KEY,
+            },
+            body: JSON.stringify({ channel, payload, targetUserId }),
+          });
+          const data = await res.json();
+          resultEl.textContent = "App2 response: " + JSON.stringify(data);
+          resultEl.style.color = res.ok ? "#155724" : "#721c24";
+        } catch (err) {
+          resultEl.textContent = "Error: " + err.message;
+          resultEl.style.color = "#721c24";
+        }
+      }
+
+      async function publishFromApp1() {
+        const targetUserId = document.getElementById("targetUserId").value;
+        const payload = JSON.parse(
+          document.getElementById("publishMessage").value || "{}",
+        );
+        const channel = document.getElementById("publishChannel").value;
+        const resultEl = document.getElementById("publishResult");
+
+        try {
+          const res = await fetch("http://localhost:3001/events", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Publish-Key": API_KEY,
+            },
+            body: JSON.stringify({ channel, payload, targetUserId }),
+          });
+          const data = await res.json();
+          resultEl.textContent = "App1 response: " + JSON.stringify(data);
+          resultEl.style.color = res.ok ? "#155724" : "#721c24";
+        } catch (err) {
+          resultEl.textContent = "Error: " + err.message;
+          resultEl.style.color = "#721c24";
+        }
+      }
+
+      async function publishTopic() {
+        const topic = prompt("Enter topic name (e.g., order:123):");
+        if (!topic) return;
+        const channel = "topic:" + topic;
+        const payload = JSON.parse(
+          document.getElementById("publishMessage").value || "{}",
+        );
+        const resultEl = document.getElementById("publishResult");
+
+        try {
+          const res = await fetch("http://localhost:3002/events", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Publish-Key": API_KEY,
+            },
+            body: JSON.stringify({ channel, payload }),
+          });
+          const data = await res.json();
+          resultEl.textContent =
+            "Topic publish response: " + JSON.stringify(data);
+          resultEl.style.color = res.ok ? "#155724" : "#721c24";
+        } catch (err) {
+          resultEl.textContent = "Error: " + err.message;
+          resultEl.style.color = "#721c24";
+        }
+      }
+
+      function clearLog(instanceId) {
+        document.getElementById("log" + instanceId).innerHTML = "";
+      }
+    </script>
+  </body>
+</html>

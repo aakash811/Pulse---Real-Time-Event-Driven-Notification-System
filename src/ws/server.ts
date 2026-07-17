@@ -1,159 +1,252 @@
-import { WebSocketServer, WebSocket } from 'ws'
-import { createServer } from 'node:http'
-import { config } from '../config/index.js'
-import { verifyJwt } from '../auth/jwt.middleware.js'
-import { registry } from './registry.js'
-import { Connection } from './connection.js'
-import { startGlobalHeartbeatChecker } from './heartbeat.js'
-import { createLogger } from '../config/logger.js'
-import { metrics } from '../metrics/prometheus.js'
+import { WebSocketServer, WebSocket } from "ws";
+import { createServer } from "node:http";
+import { config } from "../config/index.js";
+import { verifyJwt } from "../auth/jwt.middleware.js";
+import { registry } from "./registry.js";
+import { Connection } from "./connection.js";
+import { startGlobalHeartbeatChecker } from "./heartbeat.js";
+import { backfillEvents } from "../events/backfill.js";
+import {
+  addTopicSubscription,
+  removeTopicSubscription,
+  subscribeToTopic,
+  unsubscribeFromTopic,
+} from "../fanout/subscriber.js";
+import { getTopicChannel } from "../fanout/channels.js";
+import { createLogger } from "../config/logger.js";
+import { metrics } from "../metrics/prometheus.js";
 
-const logger = createLogger({ module: 'ws-server' })
+const logger = createLogger({ module: "ws-server" });
+const CHANNEL_PATTERN = /^[a-zA-Z0-9_\-:]{1,128}$/;
 
 export function createWSServer(httpServer?: ReturnType<typeof createServer>): {
-  wss: WebSocketServer
-  httpServer: ReturnType<typeof createServer>
-  close: () => Promise<void>
+  wss: WebSocketServer;
+  httpServer: ReturnType<typeof createServer>;
+  close: () => Promise<void>;
 } {
-  const server = httpServer || createServer()
+  const server = httpServer || createServer();
 
   const wss = new WebSocketServer({
     server: server,
-    path: '/ws'
-  })
+    path: "/ws",
+  });
 
   const markDisconnected = (connection: Connection, userId: string) => {
-    if (connection.disconnected) return
-    connection.disconnected = true
-    registry.unregister(userId, connection.connectionId)
-    metrics?.connectionsActive.dec()
-  }
+    if (connection.disconnected) return;
+    connection.disconnected = true;
+    connection.channelSubscriptions.forEach((channel) => {
+      if (channel.startsWith('topic:')) {
+        removeTopicSubscription(connection.connectionId, channel)
+      }
+    })
+    connection.channelSubscriptions.clear()
+    if (registry.unregister(userId, connection.connectionId)) {
+      metrics?.connectionsActive.dec();
+    }
+  };
 
-  wss.on('connection', (socket, req) => {
-    const url = new URL(req.url || '/', 'http://localhost')
-    const token = url.searchParams.get('token') || ''
+  const validateChannel = (channel: string): boolean => {
+    return CHANNEL_PATTERN.test(channel);
+  };
 
+  wss.on("connection", (socket, req) => {
     logger.info(
-      { url: req.url, hasToken: !!token, instanceId: config.instanceId },
-      'WS connection attempt'
-    )
+      { url: req.url, instanceId: config.instanceId },
+      "WS connection attempt",
+    );
 
-    const finalizeAuth = () => {
-      let userId: string | null = null
-      let closeCode: number | null = null
+    let authenticated = false;
+    let userId: string | null = null;
+    const connection = new Connection("", socket);
 
+    const finalizeAuth = (token: string, lastEventId?: string) => {
       try {
-        if (!token) {
-          throw new Error('Missing token')
+        const payload = config.skipWsAuth
+          ? { userId: `loadtest-${connection.connectionId.slice(0, 8)}` }
+          : verifyJwt(token);
+        userId = payload.userId;
+        connection.userId = userId;
+        registry.register(userId, connection);
+
+        logger.info(
+          {
+            userId,
+            connectionId: connection.connectionId,
+            instanceId: config.instanceId,
+          },
+          "Client authenticated",
+        );
+
+        metrics?.connectionsActive.inc();
+
+        connection.startHeartbeat(
+          config.heartbeatIntervalMs,
+          config.heartbeatTimeoutMs,
+          () => {
+            logger.warn(
+              { userId, connectionId: connection.connectionId },
+              "Heartbeat timeout",
+            );
+            markDisconnected(connection, userId as string);
+          },
+        );
+
+        if (lastEventId) {
+          const userChannel = `user:${userId}`;
+          backfillEvents(connection, userChannel, lastEventId).catch((err) => {
+            logger.error(
+              {
+                connectionId: connection.connectionId,
+                err: (err as Error).message,
+              },
+              "Auto-backfill failed",
+            );
+          });
         }
-        const payload = verifyJwt(token)
-        userId = payload.userId
+
+        connection.send({
+          type: "connected",
+          connectionId: connection.connectionId,
+          instanceId: config.instanceId,
+        });
+        authenticated = true;
       } catch (err) {
-        closeCode = 4001
-        logger.warn({ reason: (err as Error).message }, 'Auth failed')
+        logger.warn({ reason: (err as Error).message }, "Auth failed");
+        socket.close(4001, "Authentication failed");
       }
+    };
 
-      if (!userId) {
-        logger.warn('Closing connection: auth failed')
-        try {
-          socket.close(closeCode || 4001, 'Authentication failed')
-        } catch (err) {
-          logger.error({ err: (err as Error).message }, 'Failed to close socket after auth failure')
+    socket.on("message", (data) => {
+      try {
+        const message = JSON.parse(data.toString());
+
+        if (!authenticated) {
+          if (message.type === "auth" && message.token) {
+            finalizeAuth(message.token, message.lastEventId);
+            return;
+          }
+          socket.close(4001, "Authentication required");
+          return;
         }
-        return
+
+        if (message.type === "auth" && message.token) {
+          socket.close(4001, "Authentication already completed");
+          return;
+        }
+
+        if (message.type === "subscribe" && message.channel) {
+          if (!validateChannel(message.channel)) {
+            connection.send({
+              type: "error",
+              message: "Invalid channel format",
+            });
+            return;
+          }
+          connection.addChannel(message.channel);
+
+          if (message.channel.startsWith("topic:")) {
+            const redisChannel = addTopicSubscription(
+              connection.connectionId,
+              message.channel,
+            );
+            subscribeToTopic(redisChannel);
+          }
+
+          connection.send({ type: "subscribed", channel: message.channel });
+          return;
+        }
+        if (message.type === "unsubscribe" && message.channel) {
+          if (!validateChannel(message.channel)) {
+            connection.send({
+              type: "error",
+              message: "Invalid channel format",
+            });
+            return;
+          }
+          connection.removeChannel(message.channel);
+
+          if (message.channel.startsWith("topic:")) {
+            const redisChannel = getTopicChannel(message.channel);
+            removeTopicSubscription(connection.connectionId, message.channel);
+            unsubscribeFromTopic(redisChannel);
+          }
+
+          connection.send({ type: "unsubscribed", channel: message.channel });
+          return;
+        }
+        connection.send({ type: "ack", echo: message });
+      } catch (err) {
+        logger.warn(
+          {
+            userId: connection.userId || "unknown",
+            connectionId: connection.connectionId,
+            err: (err as Error).message,
+          },
+          "Bad message",
+        );
       }
+    });
 
-      const connection = new Connection(userId, socket)
-      registry.register(userId, connection)
-
-      logger.info(
-        { userId, connectionId: connection.connectionId, instanceId: config.instanceId },
-        'Client connected'
-      )
-
-      metrics?.connectionsActive.inc()
-
-      connection.startHeartbeat(
-        config.heartbeatIntervalMs,
-        config.heartbeatTimeoutMs,
-        () => {
-          logger.warn({ userId, connectionId: connection.connectionId }, 'Heartbeat timeout')
-          markDisconnected(connection, userId)
-        }
-      )
-
-      socket.on('message', (data) => {
-        try {
-          const message = JSON.parse(data.toString())
-          if (message.type === 'auth' && message.token) {
-            const payload = verifyJwt(message.token)
-            const newUserId = payload.userId
-            registry.unregister(connection.userId, connection.connectionId)
-            registry.register(newUserId, connection)
-            logger.info(
-              { userId: newUserId, connectionId: connection.connectionId },
-              'Late auth completed'
-            )
-            connection.send({ type: 'auth_ok', userId: newUserId })
-            return
-          }
-          if (message.type === 'subscribe' && message.channel) {
-            connection.addChannel(message.channel)
-            connection.send({ type: 'subscribed', channel: message.channel })
-            return
-          }
-          if (message.type === 'unsubscribe' && message.channel) {
-            connection.removeChannel(message.channel)
-            connection.send({ type: 'unsubscribed', channel: message.channel })
-            return
-          }
-          connection.send({ type: 'ack', echo: message })
-        } catch (err) {
-          logger.warn(
-            { userId: connection.userId, connectionId: connection.connectionId, err: (err as Error).message },
-            'Bad message'
-          )
-        }
-      })
-
-      socket.on('close', () => {
+    socket.on("close", () => {
+      if (userId) {
         logger.info(
           { userId, connectionId: connection.connectionId },
-          'Client disconnected'
-        )
-        markDisconnected(connection, userId)
-      })
+          "Client disconnected",
+        );
+        markDisconnected(connection, userId);
+      }
+    });
 
-      socket.on('error', (err) => {
-        logger.error(
-          { userId, connectionId: connection.connectionId, err: err.message },
-          'Socket error'
-        )
-        markDisconnected(connection, userId)
-      })
+    socket.on("error", (err) => {
+      logger.error(
+        {
+          userId: connection.userId || "unknown",
+          connectionId: connection.connectionId,
+          err: err.message,
+        },
+        "Socket error",
+      );
+      if (userId) {
+        markDisconnected(connection, userId);
+      }
+    });
+  });
 
-      connection.send({ type: 'connected', connectionId: connection.connectionId, instanceId: config.instanceId })
-    }
-
-    try {
-      finalizeAuth()
-    } catch (err) {
-      logger.error({ err: (err as Error).message, stack: (err as Error).stack }, 'Unhandled error in WS connection handler')
-      socket.close(1011, 'Internal server error')
-    }
-  })
-
-  wss.on('error', (err) => {
-    logger.error({ err: err.message }, 'WS server error')
-  })
+  wss.on("error", (err) => {
+    logger.error({ err: err.message }, "WS server error");
+  });
 
   return {
     wss,
     httpServer: server,
     close: () =>
       new Promise<void>((resolve) => {
-        wss.close(() => resolve())
-        server.close(() => resolve())
-      })
-  }
+        let resolved = false
+        const finish = () => {
+          if (!resolved) {
+            resolved = true
+            resolve()
+          }
+        }
+        const timeout = setTimeout(() => {
+          wss.clients.forEach((client) => {
+            try {
+              client.terminate()
+            } catch {
+              // ignore
+            }
+          })
+          finish()
+        }, 5000)
+
+        wss.close(() => {
+          clearTimeout(timeout)
+          finish()
+        })
+        server.close(() => {
+          clearTimeout(timeout)
+          finish()
+        })
+      }),
+  };
 }

@@ -2,6 +2,7 @@ import Redis from 'ioredis'
 import { config } from '../config/index.js'
 import { createLogger } from '../config/logger.js'
 import { getPresenceKey } from '../fanout/channels.js'
+import { metrics } from '../metrics/prometheus.js'
 
 const logger = createLogger({ module: 'presence' })
 
@@ -11,9 +12,15 @@ export async function setUserOnline(redis: Redis, userId: string): Promise<numbe
   await redis.expire(key, Math.ceil(config.heartbeatTimeoutMs / 1000) + 5)
   if (count === 1) {
     logger.info({ userId }, 'User came online')
+    metrics?.presenceOnlineUsers.inc()
     await publishPresenceChange(redis, userId, true)
   }
   return count
+}
+
+export async function refreshPresence(redis: Redis, userId: string): Promise<void> {
+  const key = getPresenceKey(userId)
+  await redis.expire(key, Math.ceil(config.heartbeatTimeoutMs / 1000) + 5)
 }
 
 export async function setUserOffline(redis: Redis, userId: string): Promise<boolean> {
@@ -22,6 +29,7 @@ export async function setUserOffline(redis: Redis, userId: string): Promise<bool
   if (count <= 0) {
     await redis.del(key)
     logger.info({ userId }, 'User went offline')
+    metrics?.presenceOnlineUsers.dec()
     await publishPresenceChange(redis, userId, false)
     return true
   }
@@ -37,12 +45,8 @@ export async function isUserOnline(redis: Redis, userId: string): Promise<boolea
 export async function getConnectionCount(redis: Redis, userId: string): Promise<number> {
   const key = getPresenceKey(userId)
   const count = await redis.get(key)
-  return count ? parseInt(count, 10) : 0
-}
-
-export async function refreshPresence(redis: Redis, userId: string): Promise<void> {
-  const key = getPresenceKey(userId)
-  await redis.expire(key, Math.ceil(config.heartbeatTimeoutMs / 1000) + 5)
+  const parsed = parseInt(count || '', 10)
+  return Number.isNaN(parsed) ? 0 : parsed
 }
 
 async function publishPresenceChange(redis: Redis, userId: string, online: boolean): Promise<void> {

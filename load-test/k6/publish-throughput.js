@@ -16,7 +16,10 @@ export default function () {
     targetUserId: 'user1',
   })
   const res = http.post('http://localhost:3001/events', payload, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Publish-Key': 'dev-publish-key',
+    },
   })
   check(res, { 'publish is 201': (r) => r.status === 201 })
   sleep(0.1)

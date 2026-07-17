@@ -1,4 +1,3 @@
-import { config } from '../config/index.js'
 import { createLogger } from '../config/logger.js'
 import client from 'prom-client'
 

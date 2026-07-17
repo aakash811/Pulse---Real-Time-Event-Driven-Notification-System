@@ -44,23 +44,24 @@
     function connect() {
       const token = document.getElementById('token').value
       const baseUrl = document.getElementById('url').value
-      const url = baseUrl + (baseUrl.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)
-      
+      const url = baseUrl
+
       log('Connecting to: ' + url, 'sys')
       ws = new WebSocket(url)
-      
+
       ws.onopen = () => {
-        log('WebSocket opened', 'sys')
+        log('WebSocket opened, sending auth...', 'sys')
+        ws.send(JSON.stringify({ type: 'auth', token }))
       }
-      
+
       ws.onmessage = (e) => {
         log('RECV: ' + e.data, 'recv')
       }
-      
+
       ws.onerror = (e) => {
         log('ERROR: ' + JSON.stringify(e, null, 2), 'err')
       }
-      
+
       ws.onclose = (e) => {
         let reason = e.reason || 'No reason'
         if (!reason && e.code === 1006) reason = 'Connection closed abnormally (no close frame received)'

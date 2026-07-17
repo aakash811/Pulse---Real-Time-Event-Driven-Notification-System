@@ -1,10 +1,15 @@
 import type { ConnectionLike } from '../types.js'
+import { config } from '../config/index.js'
+import { metrics } from '../metrics/prometheus.js'
+import { refreshPresence } from '../presence/presence.service.js'
+import { redis } from '../fanout/channels.js'
 
 export class Connection implements ConnectionLike {
   public readonly connectionId: string
-  public readonly userId: string
+  public userId: string
   public readonly socket: import('ws').WebSocket
-  public outboundBuffer: unknown[] = []
+  private _outboundBuffer: unknown[] = []
+  private bufferHead = 0
   public channelSubscriptions: Set<string> = new Set()
   public lastPongAt: number = Date.now()
   private closed = false
@@ -18,6 +23,14 @@ export class Connection implements ConnectionLike {
     this.socket = socket
   }
 
+  get outboundBuffer(): unknown[] {
+    return this._outboundBuffer.slice(this.bufferHead)
+  }
+
+  get outboundBufferLength(): number {
+    return this._outboundBuffer.length - this.bufferHead
+  }
+
   send(event: unknown): boolean {
     if (this.closed) return false
     const message = JSON.stringify(event)
@@ -26,7 +39,11 @@ export class Connection implements ConnectionLike {
       this.socket.send(message)
       return true
     }
-    this.outboundBuffer.push(event)
+    if (this.outboundBufferLength >= config.bufferLimit) {
+      this.bufferHead++
+      metrics?.eventsDropped.inc({ reason: 'backpressure' })
+    }
+    this._outboundBuffer.push(event)
     return false
   }
 
@@ -85,6 +102,7 @@ export class Connection implements ConnectionLike {
 
     this.socket.on('pong', () => {
       this.lastPongAt = Date.now()
+      refreshPresence(redis, this.userId).catch(() => {})
     })
   }
 }

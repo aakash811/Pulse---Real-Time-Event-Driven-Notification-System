@@ -1,5 +1,6 @@
 import { createLogger } from '../config/logger.js'
 import { registry } from './registry.js'
+import { metrics } from '../metrics/prometheus.js'
 
 const logger = createLogger({ module: 'heartbeat' })
 
@@ -18,7 +19,9 @@ export function startGlobalHeartbeatChecker(
       })
       stale.forEach((connectionId) => {
         logger.warn({ userId, connectionId, reason: 'heartbeat_timeout' }, 'Closing stale connection')
-        registry.unregister(userId, connectionId)
+        if (registry.unregister(userId, connectionId)) {
+          metrics?.connectionsActive.dec()
+        }
       })
     })
   }, intervalMs)

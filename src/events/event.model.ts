@@ -4,9 +4,9 @@ export function generateEventId(channel: string, seq: number): string {
   return `${channel}:${seq.toString().padStart(10, '0')}`
 }
 
-export function createEvent(channel: string, payload: unknown, targetUserId?: string): Omit<Event, 'createdAt'> {
+export function createEvent(channel: string, payload: unknown, targetUserId?: string, seq?: number): Omit<Event, 'createdAt'> {
   return {
-    eventId: generateEventId(channel, Date.now()),
+    eventId: generateEventId(channel, seq || Date.now()),
     channel,
     payload,
     targetUserId
