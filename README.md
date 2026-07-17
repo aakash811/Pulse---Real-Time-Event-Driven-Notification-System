@@ -1,45 +1,47 @@
 # Pulse — Real-Time Event-Driven Notification Service
 
-![CI](https://github.com/your-username/pulse/actions/workflows/ci.yml/badge.svg)
-
 ## Architecture
 
-```
-      Publisher services ──▶│   Publish API (HTTP)      │
-      (any backend)         │   POST /events            │
-                            │   [Rate Limiter]          │
-                            └────────────┬──────────────┘
-                                         │
-                                         ▼
-                            ┌──────────────────────────┐
-                            │  Redis Pub/Sub (fan-out)  │
-                            │  channels:                │
-                            │    user:{userId}          │
-                            │    topic:{topic}          │
-                            │    pulse:all              │
-                            └────────────┬──────────────┘
-                       ┌─────────────────┼─────────────────┐
-                       ▼                 ▼                 ▼
-             ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-             │ Instance A    │  │ Instance B    │  │ Instance C    │
-             │ WS Server     │  │ WS Server     │  │ WS Server     │
-             │               │  │               │  │               │
-             │ Connection    │  │ Connection    │  │ Connection    │
-             │ Registry      │  │ Registry      │  │ Registry      │
-             │ (in-memory)   │  │ (in-memory)   │  │ (in-memory)   │
-             └──────┬────────┘  └──────┬────────┘  └──────┬────────┘
-                    │                  │                   │
-                    ▼                  ▼                   ▼
-               Client(s)          Client(s)            Client(s)
+```mermaid
+graph TB
+    subgraph "Publishers"
+        OrderService["Order Service"]
+        PaymentService["Payment Service"]
+        AdminPanel["Admin Panel"]
+    end
 
-      Presence state (who's online, which instance) ───────────────────▶ Redis
-      Event log (per-channel, ordered, TTL/bounded) ────────────────────▶ Postgres
-      Fallback queue (zero-connection users) ─────────────────────────▶ Postgres/table
+    subgraph "Pulse Cluster"
+        LB["Load Balancer<br/>(optional)"]
+        InstanceA["Instance A<br/>Port 3001"]
+        InstanceB["Instance B<br/>Port 3002"]
+        InstanceC["Instance C<br/>Port 3003"]
+    end
 
-  Admin:  GET /admin/instances ──▶ Registry snapshot (auth required)
-          GET /admin/metrics ────▶ Prometheus metrics (auth required)
+    subgraph "Data Stores"
+        Redis["Redis<br/>Pub/Sub + Presence"]
+        Postgres["Postgres<br/>Event Log + Fallback"]
+        Prometheus["Prometheus + Grafana"]
+    end
 
-  Shutdown:  SIGTERM/SIGINT ──▶ HTTP drain ──▶ WS drain (5s) ──▶ Force close
+    OrderService -->|POST /events| LB
+    PaymentService -->|POST /events| LB
+    AdminPanel -->|POST /events| LB
+
+    LB --> InstanceA
+    LB --> InstanceB
+    LB --> InstanceC
+
+    InstanceA <-->|Pub/Sub + Presence| Redis
+    InstanceB <-->|Pub/Sub + Presence| Redis
+    InstanceC <-->|Pub/Sub + Presence| Redis
+
+    InstanceA -->|Durable Log| Postgres
+    InstanceB -->|Durable Log| Postgres
+    InstanceC -->|Durable Log| Postgres
+
+    InstanceA -->|Metrics| Prometheus
+    InstanceB -->|Metrics| Prometheus
+    InstanceC -->|Metrics| Prometheus
 ```
 
 **Core principle:** no server instance needs to know about any other instance directly. Redis pub/sub is the only cross-instance coordination point. Each instance only needs to know "which of _my own_ connections care about this event" — that's what makes it horizontally scalable.
