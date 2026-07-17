@@ -66,6 +66,7 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgres://postgres:postgres@postgres:5432/pulse
       - JWT_SECRET=dev-secret-change-in-production
+      - PUBLISH_API_KEY=dev-publish-key
       - INSTANCE_ID=app-1
     depends_on:
       redis:
@@ -90,6 +91,7 @@ services:
       - REDIS_URL=redis://redis:6379
       - POSTGRES_URL=postgres://postgres:postgres@postgres:5432/pulse
       - JWT_SECRET=dev-secret-change-in-production
+      - PUBLISH_API_KEY=dev-publish-key
       - INSTANCE_ID=app-2
     depends_on:
       redis:

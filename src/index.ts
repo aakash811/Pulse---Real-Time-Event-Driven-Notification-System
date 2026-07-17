@@ -1,4 +1,6 @@
+import 'dotenv/config'
 import express from 'express'
+import cors from 'cors'
 import { config } from './config/index.js'
 import { createWSServer } from './ws/server.js'
 import { startGlobalHeartbeatChecker } from './ws/heartbeat.js'
@@ -9,7 +11,8 @@ import { initEventStore } from './events/event.store.js'
 import { initFallbackQueue } from './fallback/fallback.queue.js'
 import { createPublishApi } from './api/publish.route.js'
 import { createPresenceApi } from './presence/presence.api.js'
-import { subscribeToAllChannels } from './fanout/subscriber.js'
+import { createAdminApi } from './api/admin.route.js'
+import { subscribeToAllChannels, resubscribeAllChannels } from './fanout/subscriber.js'
 
 async function main(): Promise<void> {
   logger.info(
@@ -26,14 +29,23 @@ async function main(): Promise<void> {
   )
 
   const app = express()
+  app.set('trust proxy', 1)
+  app.use(cors())
   app.use(express.json())
 
   createPublishApi(app)
   createPresenceApi(app)
+  createAdminApi(app)
   setupMetricsRoute(app)
 
-  app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', instanceId: config.instanceId })
+  app.get('/health', async (_req, res) => {
+    try {
+      await redis.ping()
+      res.json({ status: 'ok', instanceId: config.instanceId })
+    } catch (err) {
+      logger.error({ err: (err as Error).message }, 'Health check failed: Redis')
+      res.status(503).json({ status: 'degraded', instanceId: config.instanceId, reason: 'redis' })
+    }
   })
 
   const httpServer = app.listen(config.port, () => {
@@ -50,12 +62,44 @@ async function main(): Promise<void> {
     logger.info('All subsystems initialized')
   } catch (err) {
     logger.error({ err: (err as Error).message }, 'Subsystem initialization failed')
+    process.exit(1)
   }
 
+  redis.on('reconnecting', () => {
+    logger.warn('Redis reconnecting')
+  })
+
+  redis.on('end', async () => {
+    logger.warn('Redis connection ended')
+  })
+
+  redis.on('connect', async () => {
+    logger.info('Redis reconnected, resubscribing')
+    await resubscribeAllChannels()
+  })
+
   const shutdown = async (signal: string) => {
-    logger.info({ signal }, 'Shutting down')
-    await close()
-    httpServer.close()
+    logger.info({ signal }, 'Shutting down gracefully')
+
+    const drainPromise = new Promise<void>((resolve) => {
+      httpServer.close(() => {
+        logger.info('HTTP server closed')
+        resolve()
+      })
+    })
+
+    const wsClosePromise = close()
+    const timeoutPromise = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        logger.warn('Graceful shutdown timeout, forcing close')
+        resolve()
+      }, 5000)
+    })
+
+    await Promise.race([drainPromise, timeoutPromise])
+    await Promise.race([wsClosePromise, timeoutPromise])
+
+    logger.info('Shutdown complete')
     process.exit(0)
   }
 

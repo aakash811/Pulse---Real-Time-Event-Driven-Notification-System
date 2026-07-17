@@ -12,26 +12,12 @@ export type ConnectionLike = {
   isOpen(): boolean
 }
 
-export type ConnectionState = {
-  connectionId: string
-  userId: string
-  connectedAt: number
-  lastPongAt: number
-}
-
 export type Event = {
   eventId: string
   channel: string
   payload: unknown
   createdAt: Date
   targetUserId?: string
-}
-
-export type PresenceState = {
-  userId: string
-  online: boolean
-  connectionCount: number
-  lastSeenAt: Date
 }
 
 export type FallbackNotification = {
