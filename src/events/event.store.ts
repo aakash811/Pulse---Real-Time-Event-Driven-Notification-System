@@ -1,18 +1,35 @@
 import { Pool } from 'pg'
 import { config } from '../config/index.js'
 import { createLogger } from '../config/logger.js'
+import { getReadPool } from './read-replica.js'
 import type { Event } from '../types.js'
 
 const logger = createLogger({ module: 'event-store' })
 
 const pool = new Pool({
   connectionString: config.postgresUrl,
-  max: 10
+  max: 10,
+  ssl: config.postgresTlsEnabled ? { rejectUnauthorized: false } : undefined,
 })
 
 pool.on('error', (err) => {
   logger.error({ err: err.message }, 'Postgres pool error')
 })
+
+async function warmupPool(): Promise<void> {
+  try {
+    const client = await pool.connect()
+    await client.query('SELECT 1')
+    client.release()
+    logger.info('Postgres pool warmed up')
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, 'Postgres pool warmup failed')
+  }
+}
+
+warmupPool().catch(() => {})
+
+export { pool }
 
 function rowToEvent(row: Record<string, unknown>, fallbackTargetUserId?: string): Event {
   return {
@@ -54,7 +71,10 @@ export async function getEventsSince(
   lastEventId: string,
   limit: number = config.backfillMaxEvents
 ): Promise<{ events: Event[]; truncated: boolean }> {
-  const result = await pool.query(
+  const readPool = getReadPool()
+  const targetPool = readPool || pool
+
+  const result = await targetPool.query(
     `SELECT * FROM events WHERE channel = $1 AND event_id > $2 ORDER BY event_id ASC LIMIT $3`,
     [channel, lastEventId, limit + 1]
   )
@@ -62,3 +82,4 @@ export async function getEventsSince(
   const events = truncated ? result.rows.slice(0, limit).map((row) => rowToEvent(row)) : result.rows.map((row) => rowToEvent(row))
   return { events, truncated }
 }
+

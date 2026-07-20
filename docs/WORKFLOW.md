@@ -52,8 +52,8 @@ graph TB
         end
         
         subgraph "Data Stores"
-            Redis["Redis<br/>Pub/Sub + Presence"]
-            Postgres["Postgres<br/>Event Log + Fallback"]
+            Redis["Redis<br/>Pub/Sub + Presence + Bloom + Consensus"]
+            Postgres["Postgres<br/>Event Log + Fallback + Audit + Read Replica"]
             Prometheus["Prometheus + Grafana"]
         end
     end
@@ -95,7 +95,9 @@ graph TB
 sequenceDiagram
     participant Backend as Backend Service
     participant API as Publish API
+    participant RateLimit as Rate Limiter
     participant Postgres as Postgres
+    participant Bloom as Bloom Filter
     participant Redis as Redis Pub/Sub
     participant InstanceA as Instance A
     participant InstanceB as Instance B
@@ -104,9 +106,12 @@ sequenceDiagram
     Backend->>API: POST /events<br/>{channel, payload, targetUserId}
     
     Note over API: 1. Auth: X-Publish-Key
-    Note over API: 2. Validate: Zod schema
-    Note over API: 3. Seq: Redis INCR
-    Note over API: 4. Create eventId: channel:seq
+    Note over API: 2. Rate limit: hierarchical Lua
+    Note over API: 3. Validate: Zod schema
+    Note over API: 4. Seq: Redis INCR
+    
+    API->>Bloom: isEventDuplicate(eventId)
+    Bloom-->>API: false
     
     API->>Postgres: INSERT INTO events<br/>(durable log)
     Postgres-->>API: OK
@@ -147,7 +152,7 @@ sequenceDiagram
     
     Client->>Server: {type: "auth", token: "<jwt>"}
     
-    Server->>Server: verifyJwt(token)
+    Server->>Server: verifyJwt(token) timing-safe
     Server->>Registry: register(userId, connection)
     Server->>Redis: INCR presence:{userId}
     Redis-->>Server: 1
@@ -174,8 +179,9 @@ sequenceDiagram
 sequenceDiagram
     participant Client as Client
     participant Server as Instance A
-    participant Postgres as Postgres
     participant Redis as Redis
+    participant Postgres as Postgres
+    participant Backend as Backend Service
 
     Note over Client: User is connected
     Note over Client: Disconnects (tab close)
@@ -226,10 +232,12 @@ sequenceDiagram
     participant ClientB as Client B
     participant Server as Instance A
     participant TopicSub as Topic Subscribers Map
+    participant Consensus as Redis Consensus
     participant Redis as Redis
 
     ClientA->>Server: {type: "subscribe", channel: "topic:order:123"}
     Server->>TopicSub: addTopicSubscription(connA1, "topic:order:123")
+    Server->>Consensus: addTopicSubscription(connA1, "topic:order:123")
     Server->>Redis: SUBSCRIBE topic:order:123
     Server-->>ClientA: {type: "subscribed", channel}
     
@@ -260,72 +268,122 @@ sequenceDiagram
 | File                   | Purpose                                                                                                                |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `src/config/index.ts`  | Env-driven config. `POSTGRES_URL`, `JWT_SECRET`, `REDIS_URL`, `PORT`, etc. Throws at startup if required vars missing. |
-| `src/config/logger.ts` | Pino logger factory. Creates child loggers with module bindings.                                                       |
+| `src/logger.ts`        | Pino logger factory. Creates child loggers with module bindings.                                                       |
 
 ### WebSocket Layer
 
-| File                     | Purpose                                                                                                                                   |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/ws/server.ts`       | WS server bootstrap. Handles upgrade, auth flow, message routing, heartbeat setup, topic subscribe/unsubscribe.                           |
-| `src/ws/connection.ts`   | Per-connection state: `connectionId`, `userId`, `socket`, `outboundBuffer`, `channelSubscriptions`, heartbeat timers.                     |
-| `src/ws/registry.ts`     | In-memory `Map<userId, Set<Connection>>`. Tracks all connections per user. Calls `setUserOnline`/`setUserOffline` on register/unregister. |
-| `src/ws/heartbeat.ts`    | Global stale-connection scanner. Runs every `heartbeatIntervalMs`, closes connections where `now - lastPongAt > timeoutMs`.               |
-| `src/ws/backpressure.ts` | Helper functions `handleBackpressure` and `flushBuffer`. `Connection.send()` also enforces `bufferLimit` directly.                        |
+| File                          | Purpose                                                                                                                                   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/ws/server.ts`            | WS server bootstrap. Handles upgrade, auth flow, message routing, heartbeat setup, topic subscribe/unsubscribe.                           |
+| `src/ws/connection.ts`        | Per-connection state: `connectionId`, `userId`, `socket`, `outboundBuffer`, `channelSubscriptions`, heartbeat timers.                     |
+| `src/ws/registry.ts`          | In-memory `Map<userId, Set<Connection>>` + `Map<connectionId, Connection>`. Tracks all connections per user.                              |
+| `src/ws/heartbeat.ts`         | Global stale-connection scanner. Runs every `heartbeatIntervalMs`, closes connections where `now - lastPongAt > timeoutMs`.               |
+| `src/ws/backpressure-signaling.ts` | Adaptive backpressure: sends `throttle`/`buffer_full` signals to slow consumers before dropping events.                                    |
 
 ### Fan-Out Layer
 
-| File                       | Purpose                                                                                                                                                          |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/fanout/channels.ts`   | Channel naming conventions: `user:{userId}`, `topic:{name}`, `events:seq:{channel}`, `presence:{userId}`. Also exports the shared `redis` client.                |
-| `src/fanout/publisher.ts`  | Publishes events to Redis. `publishEvent` sends to `user:{userId}` + `pulse:all`. `getNextEventSeq` gets monotonic seq from Redis.                               |
-| `src/fanout/subscriber.ts` | Subscribes to Redis channels. Routes `pulse:all` messages to user connections. Routes `topic:*` messages to topic subscribers. Maintains `topicSubscribers` map. |
+| File                          | Purpose                                                                                                                                                          |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/fanout/channels.ts`      | Channel naming conventions: `user:{userId}`, `topic:{name}`, `events:seq:{channel}`, `presence:{userId}`. Also exports the shared `redis` client.                |
+| `src/fanout/redis-cluster.ts` | Redis Cluster mode support via `RedisCluster` client.                                                                                                             |
+| `src/fanout/redis-tls.ts`     | Redis TLS client factory using `REDIS_TLS_CA`, `REDIS_TLS_CERT`, `REDIS_TLS_KEY`.                                                                                |
+| `src/fanout/publisher.ts`     | Publishes events to Redis with pipeline and metrics. `publishEvent` sends to `user:{userId}` + `pulse:all`. `getNextEventSeq` gets monotonic seq from Redis.       |
+| `src/fanout/subscriber.ts`    | Subscribes to Redis channels. Routes `pulse:all` messages to user connections. Routes `topic:*` messages to topic subscribers. Maintains `topicSubscribers` map. |
+| `src/fanout/transport.ts`     | Abstraction layer supporting Redis, NATS, and Kafka backends.                                                                                                     |
 
 ### Event / Backfill Layer
 
-| File                        | Purpose                                                                                                                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/events/event.model.ts` | `generateEventId(channel, seq)` and `createEvent(channel, payload, targetUserId, seq)`. Event IDs are `channel:000000000N`.           |
-| `src/events/event.store.ts` | Postgres-backed event log. `insertEvent`, `getEventsSince(channel, lastEventId, limit)`, `rowToEvent` mapper.                         |
-| `src/events/backfill.ts`    | `backfillEvents(connection, channel, lastEventId)`. Queries Postgres, sends missed events with small delay, then `backfill_complete`. |
+| File                             | Purpose                                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/events/event.model.ts`      | `generateEventId(channel, seq)` and `createEvent(channel, payload, targetUserId, seq)`. Event IDs are `channel:000000000N`.           |
+| `src/events/event.store.ts`      | Postgres-backed event log. `insertEvent`, `getEventsSince(channel, lastEventId, limit)`, `rowToEvent` mapper. Includes pool warmup.   |
+| `src/events/backfill.ts`         | `backfillEvents(connection, channel, lastEventId)`. Queries Postgres, sends missed events with small delay, then `backfill_complete`. |
+| `src/events/read-replica.ts`     | Optional read replica pool for backfill queries. Enable with `POSTGRES_READ_URL`.                                                     |
+| `src/events/schema-registry.ts`  | Zod-based per-channel schema validation with versioning. `registerSchema(channel, schema, version)`.                                  |
 
 ### Presence Layer
 
-| File                               | Purpose                                                                                                                                                    |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/presence/presence.service.ts` | Redis presence: `setUserOnline` (INCR + EXPIRE), `setUserOffline` (DECR + DEL), `isUserOnline`, `getConnectionCount`. Publishes `presence:changes` events. |
-| `src/presence/presence.api.ts`     | Express route `GET /presence/:userId` → returns `{ userId, online, connectionCount }`.                                                                     |
+| File                                | Purpose                                                                                                                                                    |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/presence/presence.service.ts`  | Redis presence: `setUserOnline` (INCR + EXPIRE), `setUserOffline` (DECR + DEL), `isUserOnline`, `getConnectionCount`. Publishes `presence:changes` events. |
+| `src/presence/consensus.ts`         | Redis-backed topic subscription consensus. Stores connection IDs in `topic:subscribers:{channel}` Redis Set with TTL.                                      |
 
 ### Fallback Layer
 
-| File                                  | Purpose                                                                                                             |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `src/fallback/fallback.queue.ts`      | Postgres `pending_notifications` table. `initFallbackQueue` creates table, `enqueueFallback` inserts pending event. |
-| `src/fallback/channels/email.stub.ts` | Stub fallback channel. Logs `[email-stub] Would send email to user {userId}`.                                       |
+| File                                 | Purpose                                                                                                             |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `src/fallback/fallback.queue.ts`     | Postgres `pending_notifications` table. `enqueueFallback`, `markDelivered`, `markFailed`, `getPendingFallbacks`.    |
 
-### API Layer
+### Resilience Layer
 
-| File                        | Purpose                                                                                                              |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `src/api/publish.route.ts`  | `POST /events` with API key auth. Validates payload, assigns seq, persists, publishes, checks presence for fallback. |
-| `src/api/presence.route.ts` | `GET /presence/:userId` — delegates to presence service.                                                             |
+| File                                 | Purpose                                                                                                             |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `src/resilience/circuit-breaker.ts`  | `opossum` circuit breakers for Redis and Postgres. Timeouts: 3s/5s, error threshold: 50%, reset: 10s/15s.           |
 
-### Metrics Layer
+### Dedup Layer
 
-| File                        | Purpose                                                                                                                                                                                                                                      |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/metrics/prometheus.ts` | `prom-client` metrics: `ws_connections_active`, `events_published_total`, `events_delivered_total`, `events_dropped_total`, `event_delivery_latency_seconds`, `presence_online_users`, `fallback_queue_depth`. Mounts `/metrics` on Express. |
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/dedup/bloom-filter.ts`       | Redis Bloom filter (`events:bloom`) for duplicate event detection. Capacity 100k, error rate 0.1%.              |
 
 ### Auth Layer
 
-| File                         | Purpose                                                                                          |
-| ---------------------------- | ------------------------------------------------------------------------------------------------ |
-| `src/auth/jwt.middleware.ts` | `verifyJwt(token)` — verifies HS256 JWT against `JWT_SECRET`, returns `{ userId }`. No issuance. |
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/auth/permissions.ts`         | JWT scoped channel permissions. Supports `canPublish` and `canSubscribe` per channel pattern.                   |
+| `src/auth/jwt-revocation.ts`      | Redis-backed token revocation list. `revokeToken`, `isTokenRevoked`, `revokeAllUserTokens`.                     |
+
+### Security Layer
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/security/event-signing.ts`   | HMAC-SHA256 event signing with automatic key rotation. Enable with `EVENT_SIGNING_ENABLED=true`.                 |
+
+### Serialization Layer
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/serialization/msgpack.ts`    | Optional msgpack serialization for smaller payloads.                                                           |
+| `src/serialization/protobuf.ts`   | Optional protobuf serialization for schema evolution.                                                           |
+
+### Observability Layer
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/observability/tracing.ts`    | OpenTelemetry tracing with per-message WS span instrumentation. Enable with `OTEL_ENABLED=true`.                |
+| `src/metrics/prometheus.ts`       | `prom-client` metrics: connections, events, latency, drops. Mounts `/metrics` on Express.                      |
+
+### Middleware
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/middleware/correlation-id.ts`| Correlation ID middleware for HTTP requests. `X-Correlation-ID` or auto-generated UUID.                         |
+
+### Admin Layer
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/admin/admin-ws.ts`           | Real-time admin WebSocket with diff snapshots. Pushes only state changes to reduce bandwidth.                   |
+| `src/api/admin.route.ts`          | `GET /admin/instances`, `GET /admin/metrics`.                                                                  |
+| `src/audit/audit.log.ts`          | `audit_log` table for admin actions. `initAuditLog`, `logAuditEvent`.                                           |
+
+### CLI
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `src/cli/replay.ts`               | `pulse-replay` CLI for event replay by event ID, timestamp (`--since-timestamp`), or row offset (`--since-offset`). |
+
+### SDK
+
+| File                              | Purpose                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `packages/pulse-client/src/client.ts` | TypeScript client with auto-reconnect, backfill, and typed events.                                             |
 
 ### Entrypoint
 
 | File           | Purpose                                                                                                                             |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `src/index.ts` | Bootstrap: load config, create Express + WS server, init subsystems (Postgres, Redis), start heartbeat, register shutdown handlers. |
+| `src/index.ts` | Bootstrap: load config, create Express + WS server, init subsystems (Postgres, Redis, circuit breakers, bloom), start heartbeat, register shutdown handlers. |
 
 ---
 
@@ -337,6 +395,8 @@ sequenceDiagram
 sequenceDiagram
     participant Backend as Backend Service
     participant API as Publish API
+    participant RateLimit as Rate Limiter
+    participant Bloom as Bloom Filter
     participant Postgres as Postgres
     participant Redis as Redis Pub/Sub
     participant InstanceA as Instance A
@@ -346,9 +406,10 @@ sequenceDiagram
     Backend->>API: POST /events<br/>{channel, payload, targetUserId}
     
     Note over API: 1. Auth: X-Publish-Key
-    Note over API: 2. Validate: Zod schema
-    Note over API: 3. Seq: Redis INCR
-    Note over API: 4. Create eventId: channel:seq
+    Note over API: 2. Rate limit: hierarchical Lua
+    Note over API: 3. Validate: Zod schema
+    Note over API: 4. Seq: Redis INCR
+    Note over API: 5. Bloom: dedup check
     
     API->>Postgres: INSERT INTO events<br/>(durable log)
     Postgres-->>API: OK
@@ -547,6 +608,15 @@ Publish a notification event.
 }
 ```
 
+**Rate limit headers:**
+
+```
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 99
+X-RateLimit-Reset: 1690000000
+Retry-After: 45  // only present on 429
+```
+
 ### GET /presence/:userId
 
 Query user presence.
@@ -563,14 +633,16 @@ Query user presence.
 
 ### GET /health
 
-Health check.
+Health check with dependency verification.
 
 **Response (200):**
 
 ```json
 {
   "status": "ok",
-  "instanceId": "app-1"
+  "instanceId": "app-1",
+  "redis": "ok",
+  "postgres": "ok"
 }
 ```
 
@@ -652,6 +724,13 @@ Prometheus metrics.
 }
 ```
 
+**Backpressure signal:**
+
+```json
+{ "type": "throttle" }
+{ "type": "buffer_full" }
+```
+
 **Backfill complete:**
 
 ```json
@@ -685,6 +764,8 @@ Prometheus metrics.
 | `backfill`          | Server → Client | `event` (Event object)       | Replayed missed event |
 | `backfill_complete` | Server → Client | `lastEventId`                | Backfill finished     |
 | `backfill_error`    | Server → Client | `message`                    | Backfill failed       |
+| `throttle`          | Server → Client | —                            | Slow down             |
+| `buffer_full`       | Server → Client | —                            | Buffer full, dropping  |
 
 ### Internal Events (Redis Pub/Sub)
 
@@ -710,6 +791,26 @@ Example: "user:user1:0000000042"
 - Lexicographically sortable
 - Bounded backfill uses string comparison `event_id > lastEventId`
 
+### Hierarchical Rate Limiting
+
+```
+rateLimit(request):
+  keys = [
+    ratelimit:{ip},
+    ratelimit:channel:{channel},
+    ratelimit:user:{targetUserId}
+  ]
+  return Redis Lua EVAL(keys, limits):
+    for each key:
+      HMGET count, resetAt
+      if expired: reset to 0
+      if count >= limit: return 0
+      increment count, set EXPIRE
+    return 1 (allowed)
+```
+
+Single Lua script ensures all three limits are checked atomically.
+
 ### Presence TTL
 
 ```
@@ -729,23 +830,23 @@ setUserOffline:
 
 TTL handles killed processes / network partitions gracefully.
 
-### Backpressure Policy
+### Backpressure Buffer
 
 ```
-Connection.send(event):
-  IF socket.readyState !== OPEN:
-    IF outboundBuffer.length >= BUFFER_LIMIT:
-      shift() oldest event
-      increment events_dropped metric
-    push event to outboundBuffer
-    return false
-  ELSE:
-    socket.send(JSON.stringify(event))
+send(event):
+  if socket.readyState === OPEN:
+    socket.send(event)
     return true
-
-Policy: Drop oldest when buffer full.
-Rationale: Prefer stale data over blocking live delivery.
+  
+  if bufferLength >= BUFFER_LIMIT:
+    bufferHead++  // O(1) drop oldest
+    eventsDropped.inc()
+  
+  buffer.push(event)
+  return false
 ```
+
+Head pointer advancement avoids `Array.shift()` O(n) re-indexing.
 
 ### Ordering Race: Redis INCR vs Postgres INSERT
 
@@ -788,12 +889,11 @@ Rationale: Prefer stale data over blocking live delivery.
 - If event 42 never committed (rare), client misses it — but can retry with earlier `lastEventId`
 
 **Mitigation:**
-- Current design uses Postgres `created_at` timestamp as secondary sort
 - In practice, Redis INCR and Postgres INSERT happen in the same async function call, so race window is microseconds
-- For strict ordering guarantees, a single-writer pattern (one publish handler per channel) or transactional outbox pattern would be needed
+- Backfill query uses `ORDER BY event_id ASC` which returns events in sequence order regardless of commit order
+- For strict ordering guarantees, a transactional outbox pattern or single-writer sequencer per channel would be needed
 
 **Interview talking point:** "I identified this race during review. The current implementation is safe for at-least-once delivery because clients can always retry backfill with an earlier cursor. For strict exactly-once ordering, I'd implement a transactional outbox or single-writer sequencer."
-```
 
 ---
 
@@ -807,23 +907,40 @@ Rationale: Prefer stale data over blocking live delivery.
 | Instance crashes                   | Connections dropped, heartbeat timeout cleans registry | Presence goes offline after TTL; clients reconnect to other instances |
 | Slow client                        | Buffer fills, oldest events dropped                    | Other clients unaffected; `events_dropped` metric increments          |
 | Duplicate event IDs                | Client-side dedup by `eventId`                         | Idempotent processing                                                 |
+| Redis unavailable                  | Circuit breaker opens, publish fails fast              | Degraded mode: local delivery only, fallback enqueued                 |
 
 ---
 
 ## Environment Variables
 
-| Variable                | Required | Default                  | Purpose                             |
-| ----------------------- | -------- | ------------------------ | ----------------------------------- |
-| `PORT`                  | No       | `3001`                   | HTTP/WebSocket server port          |
-| `REDIS_URL`             | No       | `redis://localhost:6379` | Redis connection string             |
-| `POSTGRES_URL`          | **Yes**  | —                        | Postgres connection string          |
-| `JWT_SECRET`            | **Yes**  | —                        | JWT verification secret             |
-| `PUBLISH_API_KEY`       | No       | —                        | API key for `/events` endpoint      |
-| `INSTANCE_ID`           | No       | Auto-generated           | Unique instance identifier          |
-| `HEARTBEAT_INTERVAL_MS` | No       | `30000`                  | Heartbeat ping interval             |
-| `HEARTBEAT_TIMEOUT_MS`  | No       | `60000`                  | Timeout for missing pong            |
-| `BACKFILL_MAX_EVENTS`   | No       | `1000`                   | Max events to backfill on reconnect |
-| `BUFFER_LIMIT`          | No       | `100`                    | Max outbound buffer per connection  |
+| Variable                  | Required | Default                  | Purpose                                     |
+| ------------------------- | -------- | ------------------------ | ------------------------------------------- |
+| `PORT`                    | No       | `3001`                   | HTTP/WebSocket server port                  |
+| `INSTANCE_ID`             | No       | Auto-generated           | Unique instance identifier                  |
+| `REDIS_URL`               | No       | `redis://localhost:6379` | Redis connection string                     |
+| `REDIS_CLUSTER_URLS`      | No       | —                        | Comma-separated Redis cluster nodes         |
+| `REDIS_CLUSTER_PASSWORD`  | No       | —                        | Redis cluster password                      |
+| `REDIS_TLS_ENABLED`       | No       | `false`                  | Enable TLS for Redis connections            |
+| `REDIS_TLS_CA`            | No       | —                        | Redis TLS CA certificate (PEM)              |
+| `REDIS_TLS_CERT`          | No       | —                        | Redis TLS client certificate (PEM)          |
+| `REDIS_TLS_KEY`           | No       | —                        | Redis TLS client key (PEM)                  |
+| `POSTGRES_URL`            | **Yes**  | —                        | Postgres connection string                  |
+| `POSTGRES_READ_URL`       | No       | —                        | Postgres read replica connection string     |
+| `POSTGRES_TLS_ENABLED`    | No       | `false`                  | Enable SSL for PostgreSQL connections       |
+| `JWT_SECRET`              | **Yes**  | —                        | JWT verification secret                     |
+| `PUBLISH_API_KEY`         | No       | —                        | API key for `/events` endpoint              |
+| `ADMIN_API_KEY`           | No       | —                        | API key for `/admin/*` endpoints            |
+| `EVENT_SIGNING_ENABLED`   | No       | `false`                  | Enable HMAC event signing                   |
+| `EVENT_SIGNING_SECRET`    | No       | —                        | HMAC secret for event signing               |
+| `SCHEMA_REGISTRY_ENABLED` | No       | `false`                  | Enable per-channel Zod schema validation    |
+| `JWT_REVOCATION_ENABLED`  | No       | `false`                  | Enable Redis-backed JWT revocation list     |
+| `BLOOM_FILTER_ENABLED`    | No       | `false`                  | Enable Redis Bloom filter for dedup         |
+| `OTEL_ENABLED`            | No       | `false`                  | Enable OpenTelemetry distributed tracing    |
+| `HEARTBEAT_INTERVAL_MS`   | No       | `30000`                  | Heartbeat ping interval                     |
+| `HEARTBEAT_TIMEOUT_MS`    | No       | `60000`                  | Timeout for missing pong                    |
+| `BACKFILL_MAX_EVENTS`     | No       | `1000`                   | Max events to backfill on reconnect         |
+| `BUFFER_LIMIT`            | No       | `100`                    | Max outbound buffer per connection          |
+| `SKIP_WS_AUTH`            | No       | `false`                  | Bypass JWT auth for load testing            |
 
 ---
 
@@ -848,8 +965,8 @@ graph TB
     end
     
     subgraph "Data Stores"
-        Redis["Redis<br/>Pub/Sub + Presence"]
-        Postgres["Postgres<br/>Event Log + Fallback"]
+        Redis["Redis<br/>Pub/Sub + Presence + Bloom + Consensus"]
+        Postgres["Postgres<br/>Event Log + Fallback + Audit + Read Replica"]
         Prometheus["Prometheus + Grafana"]
     end
     

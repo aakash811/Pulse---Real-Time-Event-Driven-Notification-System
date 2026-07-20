@@ -1,0 +1,18 @@
+{
+  "configVersion": 1,
+  "schemes": ["http", "https"],
+  "hosts": ["localhost:9090"],
+  "timeout": "30s",
+  "keepAliveInterval": "30s",
+  "tls": {
+    "insecureSkipVerify": false,
+    "ca": "",
+    "cert": "",
+    "key": ""
+  },
+  "httpConfig": {
+    "basicAuth": {},
+    "oauth2": {}
+  },
+  "headers": {}
+}

@@ -3,6 +3,7 @@ import { registry } from '../ws/registry.js'
 import { createLogger } from '../config/logger.js'
 import { getUserChannel, getTopicChannel } from './channels.js'
 import { metrics } from '../metrics/prometheus.js'
+import { getRedisCluster } from './redis-cluster.js'
 import type { Event } from '../types.js'
 
 const logger = createLogger({ module: 'subscriber' })
@@ -33,7 +34,8 @@ export function removeTopicSubscription(connectionId: string, topic: string): vo
 }
 
 export async function subscribeToAllChannels(redis: Redis): Promise<void> {
-  subscriber = redis.duplicate()
+  const cluster = getRedisCluster()
+  subscriber = cluster || redis.duplicate()
 
   subscriber.on('message', (channel, message) => {
     if (!message) return
@@ -126,3 +128,4 @@ export async function unsubscribeFromTopic(channel: string): Promise<void> {
     logger.error({ channel, err: (err as Error).message }, 'Failed to unsubscribe from topic')
   }
 }
+

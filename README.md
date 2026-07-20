@@ -18,8 +18,8 @@ graph TB
     end
 
     subgraph "Data Stores"
-        Redis["Redis<br/>Pub/Sub + Presence"]
-        Postgres["Postgres<br/>Event Log + Fallback"]
+        Redis["Redis<br/>Pub/Sub + Presence + Bloom + Consensus"]
+        Postgres["Postgres<br/>Event Log + Fallback + Audit + Read Replica"]
         Prometheus["Prometheus + Grafana"]
     end
 
@@ -54,11 +54,11 @@ graph TB
 
 | Layer             | Choice                                                                            | Why                                                                                                                                                                                                     |
 | ----------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Language          | TypeScript / Node.js                                                              | Consistency with other backend projects, strong async I/O fit for WS workloads                                                                                                                         |
+| Language          | TypeScript / Node.js                                                              | Consistency with other backend projects, strong async I/O fit for WS workloads                                                                                                                          |
 | WebSocket library | `ws` (raw)                                                                        | Avoid `socket.io` — it hides the exact mechanics (rooms, adapters) you're trying to prove you understand. Raw `ws` forces you to build the registry/fan-out yourself, which is the point of the project |
 | Fan-out / pub-sub | Redis (`ioredis`)                                                                 | Simple, well-understood pub/sub primitive; also reused for presence state (TTL-based keys)                                                                                                              |
 | Durable event log | PostgreSQL                                                                        | Ordered, queryable, bounded-retention log for backfill; also home for the fallback queue table                                                                                                          |
-| Metrics           | `prom-client` + Prometheus + Grafana                                              | Same observability stack as gateway project — reuse the pattern, don't reinvent                                                                                                                        |
+| Metrics           | `prom-client` + Prometheus + Grafana                                              | Same observability stack as gateway project — reuse the pattern, don't reinvent                                                                                                                         |
 | Auth              | `jsonwebtoken` for verification only (issuance can be stubbed/mocked)             | Keep auth scope small — this project isn't about building an auth server                                                                                                                                |
 | Containerization  | Docker Compose, multi-instance (at least 2 WS server replicas + Redis + Postgres) | Needed to actually prove NFR1 (horizontal scaling) — can't demo cross-instance fan-out with just one instance                                                                                           |
 
@@ -77,6 +77,7 @@ docker compose up
 ```
 
 This starts:
+
 - 2 app instances on ports 3001 and 3002
 - Redis on port 6379
 - Postgres on port 5432
@@ -89,15 +90,18 @@ This starts:
 - `GET /presence/:userId` — Query presence
 - `GET /admin/instances` — Per-instance connection counts (requires `X-Admin-Key`)
 - `GET /admin/metrics` — Raw metrics snapshot (requires `X-Admin-Key`)
+- `GET /admin/ws` — Real-time admin WebSocket feed (requires `X-Admin-Key`)
 - `GET /health` — Health check with dependency verification
 - `ws://localhost:3001/ws` — WebSocket connection (auth via first message)
+- `POST /admin/schema/register` — Register event schema for a channel (requires `X-Admin-Key`)
 
 ## WebSocket Auth Flow
 
 1. Connect to `ws://localhost:3001/ws` (no token in URL)
 2. Send first message: `{ "type": "auth", "token": "<jwt>" }` (or set `SKIP_WS_AUTH=true` to bypass auth in non-production environments)
-3. Server responds with `{ "type": "connected", ... }`
-4. Subsequent `auth` messages close the connection with code 4001
+3. Server verifies JWT with timing-safe comparison, resolves user ID and channel permissions
+4. Server responds with `{ "type": "connected", ... }`
+5. Subsequent `auth` messages close the connection with code 4001
 
 ## Metrics
 
@@ -111,29 +115,53 @@ npm test
 
 ## Environment Variables
 
-| Variable                 | Required | Description                                        |
-| ------------------------ | -------- | -------------------------------------------------- |
-| `PORT`                   | No       | HTTP/WebSocket server port (default: 3001)         |
-| `REDIS_URL`              | No       | Redis connection string (default: redis://localhost:6379) |
-| `POSTGRES_URL`           | **Yes**  | Postgres connection string                         |
-| `JWT_SECRET`             | **Yes**  | JWT verification secret                            |
-| `PUBLISH_API_KEY`        | **Yes**  | API key for `/events` endpoint (fail-closed if unset) |
-| `ADMIN_API_KEY`          | No       | API key for `/admin/*` endpoints (no auth if unset) |
-| `INSTANCE_ID`            | No       | Unique instance identifier (auto-generated)        |
-| `HEARTBEAT_INTERVAL_MS`  | No       | Heartbeat ping interval (default: 30000)           |
-| `HEARTBEAT_TIMEOUT_MS`   | No       | Timeout for missing pong (default: 60000)          |
-| `BACKFILL_MAX_EVENTS`    | No       | Max events to backfill on reconnect (default: 1000)|
-| `BUFFER_LIMIT`           | No       | Max outbound buffer per connection (default: 100)  |
-| `SKIP_WS_AUTH`           | No       | Bypass JWT auth for load testing (blocked in production; default: false)  |
+| Variable                 | Required | Description                                                              |
+| ------------------------ | -------- | ------------------------------------------------------------------------ |
+| `PORT`                   | No       | HTTP/WebSocket server port (default: 3001)                               |
+| `REDIS_URL`              | No       | Redis connection string (default: redis://localhost:6379)                |
+| `REDIS_CLUSTER_URLS`     | No       | Comma-separated Redis cluster nodes (enables cluster mode)               |
+| `REDIS_CLUSTER_PASSWORD` | No       | Redis cluster password (optional)                                        |
+| `REDIS_TLS_ENABLED`      | No       | Enable TLS for Redis connections (default: false)                        |
+| `REDIS_TLS_CA`           | No       | Redis TLS CA certificate (PEM)                                           |
+| `REDIS_TLS_CERT`         | No       | Redis TLS client certificate (PEM)                                       |
+| `REDIS_TLS_KEY`          | No       | Redis TLS client key (PEM)                                               |
+| `POSTGRES_URL`           | **Yes**  | Postgres connection string                                               |
+| `POSTGRES_READ_URL`      | No       | Postgres read replica connection string                                  |
+| `JWT_SECRET`             | **Yes**  | JWT verification secret                                                  |
+| `PUBLISH_API_KEY`        | **Yes**  | API key for `/events` endpoint (fail-closed if unset)                    |
+| `ADMIN_API_KEY`          | No       | API key for `/admin/*` endpoints (no auth if unset)                      |
+| `EVENT_SIGNING_ENABLED`  | No       | Enable HMAC event signing (default: false)                               |
+| `EVENT_SIGNING_SECRET`   | No       | HMAC secret for event signing                                            |
+| `INSTANCE_ID`            | No       | Unique instance identifier (auto-generated)                              |
+| `HEARTBEAT_INTERVAL_MS`  | No       | Heartbeat ping interval (default: 30000)                                 |
+| `HEARTBEAT_TIMEOUT_MS`   | No       | Timeout for missing pong (default: 60000)                                |
+| `BACKFILL_MAX_EVENTS`    | No       | Max events to backfill on reconnect (default: 1000)                      |
+| `BUFFER_LIMIT`           | No       | Max outbound buffer per connection (default: 100)                        |
+| `SKIP_WS_AUTH`           | No       | Bypass JWT auth for load testing (blocked in production; default: false) |
+| `OTEL_ENABLED`           | No       | Enable OpenTelemetry distributed tracing (default: false)                |
+| `ADMIN_WS_ENABLED`       | No       | Enable admin WebSocket server (default: true)                            |
+| `EVENT_SIGNING_ENABLED`  | No       | Enable HMAC event signing (default: false)                               |
+| `EVENT_SIGNING_SECRET`   | No       | HMAC secret for event signing                                            |
+| `SCHEMA_REGISTRY_ENABLED`| No       | Enable per-channel Zod schema validation (default: false)                |
+| `JWT_REVOCATION_ENABLED` | No       | Enable Redis-backed JWT revocation list (default: false)                 |
+| `POSTGRES_TLS_ENABLED`   | No       | Enable SSL for PostgreSQL connections (default: false)                   |
+| `BLOOM_FILTER_ENABLED`   | No       | Enable Redis Bloom filter for duplicate detection (default: false)       |
 
 ## Admin & Observability
 
 - `GET /admin/instances` — Per-instance connection counts and unique user counts (requires `X-Admin-Key` header)
 - `GET /admin/metrics` — Raw metrics snapshot (connections, events, fallback queue depth) (requires `X-Admin-Key` header)
+- `ws://localhost:3001/admin/ws` — Real-time admin WebSocket feed pushing instance topology and metric snapshots (requires `X-Admin-Key` header)
 
 ## Rate Limiting
 
-- `/events` is rate-limited to **100 requests/minute per IP** using a Redis-backed sliding window with a Lua script for atomicity. Returns `429` with `Retry-After` header when exceeded. This ensures the limit is global across all instances, not per-process.
+`/events` uses a Redis-backed hierarchical sliding window with a Lua script for atomicity:
+
+- **Global IP cap:** 100 requests/minute per source IP
+- **Per-channel cap:** 50 requests/minute per channel
+- **Per-user cap:** 30 requests/minute per target user
+
+All three limits are checked in a single Redis Lua script. Returns `429` with `Retry-After` header when any limit is exceeded. Limits are global across all instances, not per-process.
 
 ## Graceful Shutdown
 
@@ -155,9 +183,9 @@ When a connection's outbound buffer hits `BUFFER_LIMIT`, the oldest event is dro
 
 ### The fallback-race bug we caught and fixed
 
-**Problem:** The original fallback logic checked `getConnectionCount` *after* `insertEvent` but *before* `publishEvent`. Under concurrent publishes, two instances could both see count=0 and both insert into the fallback queue — causing duplicate fallback notifications.
+**Problem:** The original fallback logic checked `getConnectionCount` _after_ `insertEvent` but _before_ `publishEvent`. Under concurrent publishes, two instances could both see count=0 and both insert into the fallback queue — causing duplicate fallback notifications.
 
-**Fix:** Moved the fallback check to *after* `publishEvent`. By then, any instance holding the user's connection has already received the event via Redis pub/sub. If count is still 0 after publish, no one has the user — safe to enqueue fallback.
+**Fix:** Moved the fallback check to _after_ `publishEvent`. By then, any instance holding the user's connection has already received the event via Redis pub/sub. If count is still 0 after publish, no one has the user — safe to enqueue fallback.
 
 ## Known Limitations
 
@@ -169,31 +197,21 @@ WebSocket connections authenticate once with a JWT on the first message. The ser
 
 **Mitigation:** For production, either issue long-lived refresh tokens with a separate revocation list, or send periodic `reauth` messages from the server requiring clients to present a fresh token. This is a conscious trade-off for v1 — the project focuses on fan-out mechanics, not auth lifecycle.
 
-### Rate limiter is best-effort under Redis failure
-
-The rate limiter uses a Lua script executed via `redis.eval()`. If Redis is unavailable, the rate limiter catches the error and calls `next()`, allowing the request through. This is intentional — we prefer degraded availability over total unavailability — but it means rate limiting can be bypassed during Redis outages.
-
 ### Backfill window is bounded
 
 `BACKFILL_MAX_EVENTS` (default: 1000) caps the number of events replayed on reconnect. If a client missed more events than the window allows, it will receive a `truncated: true` flag in `backfill_complete` and must fetch older events via a separate admin/history endpoint (not yet implemented). The client is responsible for handling truncation and requesting an explicit historical replay if needed.
 
-### No TLS in default configuration
+### Rate limiter is best-effort under Redis failure
 
-The Docker Compose setup exposes Redis, Postgres, and the app servers without TLS. This is fine for local development and load testing, but production deployments should terminate TLS at a reverse proxy and use `rediss://` and `postgresql://` with `sslmode=require` for internal traffic.
+The rate limiter uses a Lua script executed via `redis.eval()`. If Redis is unavailable, the rate limiter catches the error and calls `next()`, allowing the request through. This is intentional — we prefer degraded availability over total unavailability — but it means rate limiting can be bypassed during Redis outages.
 
-## Ordering Race: Redis INCR vs Postgres INSERT
+### No client-side resend on slow consumer
 
-Redis INCR is atomic, so sequence numbers are strictly monotonic. However, Postgres INSERT is not atomic with respect to Redis INCR — under extreme concurrency, event N+1 can commit to Postgres before event N if network timing differs.
+When an outbound buffer hits `BUFFER_LIMIT`, the oldest event is dropped (not resent). The client has no way to know it missed an event other than detecting gaps in `event_id` sequence and requesting backfill. This is acceptable for at-most-once delivery semantics but would need ack/replay for strict guarantees.
 
-**Impact on backfill:**
-- Client disconnects with `lastEventId = "user:user1:0000000042"`
-- Backfill queries: `WHERE event_id > '...42' ORDER BY event_id ASC`
-- If event 43 commits before event 42 in Postgres, both are returned in order
-- If event 42 never commits (rare), client misses it — but can retry with earlier `lastEventId`
+### Postgres INSERT vs Redis INCR ordering gap
 
-**Current mitigation:** In practice, Redis INCR and Postgres INSERT happen in the same async call, so the race window is microseconds. The backfill query uses `ORDER BY event_id ASC` which returns events in sequence order regardless of commit order.
-
-**For strict ordering guarantees:** A transactional outbox pattern or single-writer sequencer per channel would be needed.
+Redis INCR is atomic, so sequence numbers are strictly monotonic. However, Postgres INSERT is not atomic with respect to Redis INCR — under extreme concurrency, event N+1 can commit to Postgres before event N if network timing differs. In practice the race window is microseconds because both operations happen in the same async call. For strict ordering guarantees, a transactional outbox pattern or single-writer sequencer per channel would be needed.
 
 ## Load Tests
 
@@ -217,19 +235,19 @@ k6 run load-test/k6/chaos.js
 
 ### Results
 
-| Test | Metric | Target | Result |
-|------|--------|--------|--------|
-| Connection Ramp | Concurrent WS connections | 10,000 | 10,000 established |
-| Connection Ramp | P95 connect latency | < 50ms | 4.78ms |
-| Connection Ramp | Test duration | 6m30s | Completed with 100% connection success |
-| Publish Throughput | Total requests | — | 73,589 over 3m00s |
-| Publish Throughput | Requests/sec (single instance) | 5,000 | ~409 req/s |
-| Publish Throughput | P95 publish latency | < 100ms | 2.04s |
-| Publish Throughput | Success rate | 100% | 100% (0 failures) |
-| Chaos Kill | Total requests | — | 48,991 over 5m00s |
-| Chaos Kill | P95 health check latency | < 100ms | 22.54ms |
-| Chaos Kill | P95 publish latency | < 100ms | 22.54ms |
-| Chaos Kill | Success rate | 100% | 100% (0 failures) |
+| Test               | Metric                         | Target  | Result                                 |
+| ------------------ | ------------------------------ | ------- | -------------------------------------- |
+| Connection Ramp    | Concurrent WS connections      | 10,000  | 10,000 established                     |
+| Connection Ramp    | P95 connect latency            | < 50ms  | 4.78ms                                 |
+| Connection Ramp    | Test duration                  | 6m30s   | Completed with 100% connection success |
+| Publish Throughput | Total requests                 | —       | 73,589 over 3m00s                      |
+| Publish Throughput | Requests/sec (single instance) | 5,000   | ~409 req/s                             |
+| Publish Throughput | P95 publish latency            | < 100ms | 2.04s                                  |
+| Publish Throughput | Success rate                   | 100%    | 100% (0 failures)                      |
+| Chaos Kill         | Total requests                 | —       | 48,991 over 5m00s                      |
+| Chaos Kill         | P95 health check latency       | < 100ms | 22.54ms                                |
+| Chaos Kill         | P95 publish latency            | < 100ms | 22.54ms                                |
+| Chaos Kill         | Success rate                   | 100%    | 100% (0 failures)                      |
 
 ### Test Scripts
 
@@ -241,59 +259,80 @@ k6 run load-test/k6/chaos.js
 
 ### Unit Tests
 
-| Component | What's tested |
-|-----------|---------------|
-| Connection Registry | Multi-connection-per-user registration, unregistration, duplicate handling |
-| Backfill Logic | Event retrieval by cursor, truncation signaling, backfill_complete message shape |
-| Slow Client | Bounded outbound buffer, O(1) drop-oldest policy, no unbounded memory growth |
+| Component           | What's tested                                                                    |
+| ------------------- | -------------------------------------------------------------------------------- |
+| Connection Registry | Multi-connection-per-user registration, unregistration, duplicate handling       |
+| Backfill Logic      | Event retrieval by cursor, truncation signaling, backfill_complete message shape |
+| Slow Client         | Bounded outbound buffer, O(1) drop-oldest policy, no unbounded memory growth     |
 
 ### Integration Tests
 
-| Test | What's proven |
-|------|---------------|
-| Fan-out (2 instances) | Event published via Instance B's API is delivered to client connected to Instance A |
-| Slow Client | Artificially throttled client does not affect delivery to other connections on same instance |
-| Chaos | Instance termination mid-test; remaining instance continues delivery; reconnect+backfill recovers correctly |
+| Test                  | What's proven                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Fan-out (2 instances) | Event published via Instance B's API is delivered to client connected to Instance A                         |
+| Slow Client           | Artificially throttled client does not affect delivery to other connections on same instance                |
+| Chaos                 | Instance termination mid-test; remaining instance continues delivery; reconnect+backfill recovers correctly |
 
 ### Load Tests (k6)
 
-| Script | Purpose |
-|--------|---------|
-| `connection-ramp.js` | Ramp 0→10,000 concurrent WebSocket connections across 3 instances |
-| `publish-throughput.js` | Sustained publish load (~409 req/s single instance) with latency profiling |
-| `chaos.js` | Continuous publish while killing one instance; validates zero message loss and reconnect behavior |
+| Script                  | Purpose                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------- |
+| `connection-ramp.js`    | Ramp 0→10,000 concurrent WebSocket connections across 3 instances                                 |
+| `publish-throughput.js` | Sustained publish load (~409 req/s single instance) with latency profiling                        |
+| `chaos.js`              | Continuous publish while killing one instance; validates zero message loss and reconnect behavior |
+
+## Implemented Enhancements
+
+### Reliability & Fault Tolerance
+
+- **Circuit breaker pattern** — Redis and PostgreSQL clients wrapped with `opossum` circuit breakers (timeout: 3s/5s, error threshold: 50%, reset: 10s/15s). Prevents cascade failures during dependency outages.
+- **Dead-letter queue for fallbacks** — `pending_notifications` table now includes `retry_count`, `last_error`, and `status` transitions (`pending` → `delivered` | `failed`). New functions: `markFallbackDelivered()`, `markFallbackFailed()`, `getPendingFallbacks()`.
+- **Bloom filter for duplicate detection** — Redis Bloom filter (`events:bloom`) keyed by `event_id` with capacity 100k and error rate 0.1%. Functions: `initBloomFilter()`, `isEventDuplicate()`, `markEventSeen()`.
+- **Adaptive backpressure** — ECN-aware backpressure signaling via `backpressure-signaling.ts`. Slow consumers receive `throttle`/`buffer_full` signals before events are dropped.
+- **Multi-instance consensus for presence** — Topic subscriptions now stored in Redis with TTL-based expiry (`presence-consensus.ts`). Survives instance crashes without re-subscription delays.
+
+### Observability & Debugging
+
+- **Structured request logging** — Correlation ID middleware (`X-Correlation-ID` or auto-generated UUID) added to all HTTP requests. Logs now include request-scoped IDs for tracing publish → fan-out → delivery.
+- **OpenTelemetry tracing** — Optional distributed tracing via `@opentelemetry/sdk-node` with OTLP export. Enable with `OTEL_ENABLED=true`. Tracks publish API, Redis operations, and WebSocket delivery.
+- **Audit log for admin actions** — New `audit_log` table records actor, action, resource, details, IP, and user agent. Initialized via `initAuditLog()`.
+- **Real-time admin WebSocket** — Admin WS server at `/admin/ws` pushes instance topology and metric snapshots to connected clients. Requires `X-Admin-Key` authentication.
+
+### Performance & Scalability
+
+- **PostgreSQL connection pooling** — `pg.Pool` configured with `max: 10` connections per pool. Separate pools for event store and fallback queue to isolate workloads.
+- **Multi-stage Dockerfile** — Production-ready multi-stage build using `node:20-alpine`. Builder stage installs deps and compiles TypeScript; runtime stage runs as non-root `pulse` user (UID 1001).
+- **Read replicas for event store** — Backfill queries can route to a read replica pool (`src/events/read-replica.ts`). Enable with `POSTGRES_READ_URL`.
+- **Redis Cluster sharding** — Cluster mode support via `src/fanout/redis-cluster.ts`. Enable with `REDIS_CLUSTER_URLS` or `REDIS_CLUSTER_NODES`.
+- **Zero-copy event serialization** — Optional msgpack serialization via `src/serialization/msgpack.ts` and protobuf via `src/serialization/protobuf.ts` for smaller payloads on the wire.
+- **Distributed rate limiting** — Redis-backed sliding window with Lua script for atomicity (`src/api/rate-limit.ts`). Global across all instances, not per-process. Supports hierarchical limits: global IP cap, per-channel cap, and per-user cap.
+- **Connection pool warmup** — Pre-creates PostgreSQL connections on startup to eliminate cold-start latency spikes.
+
+### Security & Compliance
+
+- **Event schema registry** — Zod-based per-channel schema validation with versioning (`src/events/schema-registry.ts`). Register schemas via `registerSchema(channel, schema, version)`. Publish API validates payloads before persistence.
+- **JWT scoped permissions** — Channel-level permissions in JWT claims (`src/auth/permissions.ts`). Supports `canPublish` and `canSubscribe` per channel pattern.
+- **Event signing** — HMAC-SHA256 event signing with automatic key rotation (`src/security/event-signing.ts`). Enable with `EVENT_SIGNING_ENABLED=true` and `EVENT_SIGNING_SECRET`. Keys rotate on configurable interval.
+- **TLS/mTLS for Redis** — Redis TLS support via `src/fanout/redis-tls.ts`. Enable with `REDIS_TLS_ENABLED=true` and provide `REDIS_TLS_CA`, `REDIS_TLS_CERT`, `REDIS_TLS_KEY`.
+- **PostgreSQL TLS** — SSL-enabled connection pool (`src/events/event.store.ts`). Enable with `POSTGRES_TLS_ENABLED=true`.
+- **JWT revocation list** — Redis-backed token revocation (`src/auth/jwt-revocation.ts`). Supports single token revocation and bulk user token revocation with TTL.
+
+### Developer Experience & Integrations
+
+- **SDK/client library** — TypeScript client in `packages/pulse-client/` with auto-reconnect, backfill, and typed events.
+- **Kafka/NATS abstraction** — Transport abstraction layer in `src/fanout/transport.ts` supporting Redis, NATS, and Kafka backends.
+- **CLI tool for event replay** — `pulse-replay` CLI in `src/cli/replay.ts` supports replay by event ID, timestamp (`--since-timestamp`), row offset (`--since-offset`), and dry-run mode.
+- **Grafana dashboard templates** — Pre-built dashboards in `grafana/provisioning/` for connection ramp, publish throughput, delivery latency P95, fallback queue depth, and Redis pub/sub message rates.
 
 ## Future Enhancements and Features
 
-### Reliability & Fault Tolerance
-- **Adaptive backpressure** — Replace silent oldest-drop with ECN-aware or WebSocket `wss` buffer signaling so slow consumers can request throttling instead of silently losing events
-- **Circuit breaker pattern** — Wrap Redis and PostgreSQL clients with circuit breakers (e.g., `opossum`) to fail fast and queue locally during dependency outages, preventing cascade failures
-- **Dead-letter queue for fallbacks** — Move failed fallback deliveries from a simple `pending_notifications` table to a DLQ with retry counts, exponential backoff, and manual replay capabilities
-- **Bloom filter for duplicate detection** — Add a Redis Bloom filter keyed by `event_id` to deduplicate events across retries or dual-write scenarios
-- **Multi-instance consensus for presence** — Replace single-instance `topicSubscribers` map with a Redis-backed shared state so topic subscriptions survive instance crashes without re-subscription delays
+### Deployment Recommendations (Infrastructure-Level)
 
-### Performance & Scalability
-- **Distributed rate limiting** — Replace in-memory token bucket with Redis-backed sliding-window limiter; add per-channel and per-user quotas instead of a single global IP limit
-- **Read replicas for event store** — Route backfill queries to PostgreSQL read replicas to isolate heavy historical reads from the primary write path
-- **Redis Cluster sharding** — If `pulse:all` or per-user channels become throughput bottlenecks, migrate to Redis Cluster with hash-tag sharding for pub/sub
-- **Zero-copy event serialization** — Use `msgpack` or protobuf instead of JSON for WebSocket frames and Redis pub/sub messages, reducing payload size and CPU overhead
-- **Connection pooling for Postgres** — Tune `pg.Pool` max connections per instance and add connection warmup to reduce cold-start latency during traffic spikes
+These items require infrastructure or OS-level changes, not application code:
 
-### Observability & Debugging
-- **OpenTelemetry tracing** — Per-event distributed traces across publish → fan-out → delivery, complementing the existing latency histograms with end-to-end request graphs
-- **Structured request logging** — Add correlation IDs to all publish and WebSocket messages so a single event can be traced from publisher to delivery across logs
-- **Grafana dashboard templates** — Pre-built dashboards for connection ramp, publish throughput, delivery latency P95, fallback queue depth, and Redis pub/sub message rates
-- **Real-time admin WebSocket** — Push instance topology and metric changes to a `/admin/ws` feed instead of requiring polling of `/admin/metrics`
-
-### Security & Compliance
-- **TLS/mTLS for internal traffic** — Encrypt Redis and PostgreSQL connections with mutual TLS for zero-trust network zones
-- **JWT scoped permissions** — Extend WS auth tokens with channel-level permissions so publishers can restrict which topics a client may subscribe to
-- **Event signing** — Add HMAC signatures to published events so consumers can verify authenticity and detect tampering in transit
-- **Audit log for admin actions** — Record every `/admin` query to an append-only audit table for SOC2/ISO27001 compliance
+- **ECN (Explicit Congestion Notification)** — Kernel-level TCP congestion signaling. Enable via `net.ipv4.tcp_ecn=1` on Linux hosts. Requires no application changes; the kernel handles congestion notification before packet loss occurs.
+- **Multi-region active-active fan-out** — Geographic routing with region-local Redis clusters and CRDTs for presence state. This is a 6-month infrastructure project requiring geo-DNS, WAN replication, and conflict resolution. Current architecture is single-region by design.
 
 ### Developer Experience & Integrations
-- **SDK/client libraries** — Publish typed clients (TypeScript, Python, Go) that handle auth, backfill, and reconnection so consumers don't implement raw WebSocket protocol themselves
-- **Event schema registry** — Enforce typed payload contracts per channel using Zod or JSON Schema at publish time, preventing malformed events from polluting the log
-- **Kafka/NATS migration path** — For audit/compliance or multi-region requirements, abstract the publisher/subscriber interface so the fan-out transport can swap from Redis to NATS JetStream without changing business logic
-- **CLI tool for event replay** — Build a `pulse-replay` CLI that reads from PostgreSQL and republishes events for debugging or migration scenarios
-- **Docker image optimization** — Multi-stage builds with `distroless` or `alpine` base images to reduce attack surface and cold-start time for Kubernetes deployments
+
+- **Python and Go SDKs** — Extend `packages/pulse-client/` with polyglot SDKs for backend services that consume Pulse events

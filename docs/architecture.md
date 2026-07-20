@@ -2,34 +2,46 @@
 
 ## 1. High-Level Architecture
 
-```
-                         ┌──────────────────────────┐
-   Publisher services ──▶│   Publish API (HTTP)      │
-   (any backend)         │   POST /events            │
-                         └────────────┬──────────────┘
-                                      │
-                                      ▼
-                         ┌──────────────────────────┐
-                         │  Redis Pub/Sub (fan-out)  │◀────────────────┐
-                         │  channel: events:{type}   │                 │
-                         └────────────┬──────────────┘                 │
-                    ┌─────────────────┼─────────────────┐              │
-                    ▼                 ▼                 ▼              │
-          ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │
-          │ Instance A    │  │ Instance B    │  │ Instance C    │        │
-          │ WS Server     │  │ WS Server     │  │ WS Server     │       │
-          │               │  │               │  │               │       │
-          │ Connection    │  │ Connection    │  │ Connection    │       │
-          │ Registry      │  │ Registry      │  │ Registry      │       │
-          │ (in-memory)   │  │ (in-memory)   │  │ (in-memory)   │       │
-          └──────┬────────┘  └──────┬────────┘  └──────┬────────┘      │
-                 │                  │                   │              │
-                 ▼                  ▼                   ▼              │
-            Client(s)          Client(s)            Client(s)          │
-                                                                        │
-   Presence state (who's online, which instance) ───────────────────▶ Redis
-   Event log (per-channel, ordered, TTL/bounded) ────────────────────▶ Postgres
-   Fallback queue (zero-connection users) ─────────────────────────▶ Postgres/table
+```mermaid
+graph TB
+    subgraph "Publishers"
+        OrderService["Order Service"]
+        PaymentService["Payment Service"]
+        AdminPanel["Admin Panel"]
+    end
+
+    subgraph "Pulse Cluster"
+        LB["Load Balancer<br/>(optional)"]
+        InstanceA["Instance A<br/>Port 3001"]
+        InstanceB["Instance B<br/>Port 3002"]
+        InstanceC["Instance C<br/>Port 3003"]
+    end
+
+    subgraph "Data Stores"
+        Redis["Redis<br/>Pub/Sub + Presence + Bloom + Consensus"]
+        Postgres["Postgres<br/>Event Log + Fallback + Audit + Read Replica"]
+        Prometheus["Prometheus + Grafana"]
+    end
+
+    OrderService -->|POST /events| LB
+    PaymentService -->|POST /events| LB
+    AdminPanel -->|POST /events| LB
+
+    LB --> InstanceA
+    LB --> InstanceB
+    LB --> InstanceC
+
+    InstanceA <-->|Pub/Sub + Presence| Redis
+    InstanceB <-->|Pub/Sub + Presence| Redis
+    InstanceC <-->|Pub/Sub + Presence| Redis
+
+    InstanceA -->|Durable Log| Postgres
+    InstanceB -->|Durable Log| Postgres
+    InstanceC -->|Durable Log| Postgres
+
+    InstanceA -->|Metrics| Prometheus
+    InstanceB -->|Metrics| Prometheus
+    InstanceC -->|Metrics| Prometheus
 ```
 
 **Core principle:** no server instance needs to know about any other instance directly. Redis pub/sub is the only cross-instance coordination point. Each instance only needs to know "which of _my own_ connections care about this event" — that's what makes it horizontally scalable.
@@ -38,107 +50,280 @@
 
 ### 2.1 Connect flow
 
-1. Client opens WebSocket connection with JWT in query param or first message
-2. Server verifies JWT, resolves user ID
-3. Server registers connection in local in-memory registry: `userId → Set<connectionId>`
-4. Server updates presence in Redis: `presence:{userId}` incremented, TTL refreshed
-5. Server subscribes the connection to relevant Redis channels (user's personal channel + any topic channels the client requests)
-6. Client optionally sends `lastEventId` per channel → server triggers backfill from Postgres event log
+1. Client opens WebSocket connection to `ws://localhost:3001/ws`
+2. Client sends first message: `{ "type": "auth", "token": "<jwt>" }` (or set `SKIP_WS_AUTH=true` to bypass auth in non-production environments)
+3. Server verifies JWT with timing-safe comparison, resolves user ID and channel permissions
+4. Server creates `Connection` object, registers in local in-memory registry: `userId → Set<Connection>`
+5. Server updates presence in Redis: `presence:{userId}` incremented with TTL, publishes presence change if first connection
+6. Server initializes backpressure buffer, starts heartbeat ping/pong loop
+7. If client sent `lastEventId`, server triggers backfill from Postgres event log
+8. Server responds with `{ "type": "connected", ... }`
 
 ### 2.2 Publish flow
 
 1. Publisher service calls `POST /events` with `{channel, payload, targetUserId?}`
-2. Publish API assigns a monotonic event ID (per channel) and persists the event to Postgres (durable log, bounded retention)
-3. Publish API publishes the event to the relevant Redis pub/sub channel
-4. **Every instance** subscribed to that Redis channel receives it
-5. Each instance checks its **local** connection registry: does it hold any connections for the target user/channel?
-   - If yes → push over WebSocket to those connections (respecting per-connection backpressure buffer)
-   - If no → ignore, no-op (cheap check, no cross-instance calls needed)
-6. If presence check shows zero connections _anywhere_ for the target user, publish API instead writes to the fallback queue table
+2. Rate limiter checks hierarchical limits: global IP (100/min), per-channel (50/min), per-user (30/min) via Redis Lua script
+3. API key verified with `crypto.timingSafeEqual`, Zod schema validates `channel` and `targetUserId` format
+4. Publish API assigns monotonic event ID per channel via Redis Lua `INCR` (atomic, no race)
+5. Event persisted to Postgres event log with `target_user_id`
+6. Bloom filter checked for duplicate `event_id` (optional)
+7. Event published to Redis pub/sub channels:
+   - If `targetUserId` present: `user:{userId}` + `pulse:all`
+   - If topic channel: `topic:{topic}`
+8. **Every instance** subscribed to that Redis channel receives it via subscriber
+9. Each instance checks its **local** connection registry:
+   - For `pulse:all` messages: `registry.getConnections(targetUserId)` → O(1) lookup
+   - For topic messages: `topicSubscribers.get(channel)` → O(1) lookup, then `registry.getConnection(connectionId)` → O(1) per subscriber
+10. Matching connections receive event via `Connection.send()`:
+    - If socket ready → send immediately
+    - If buffer full → drop oldest (O(1) head pointer advance), increment `events_dropped` metric
+    - Otherwise → queue in outbound buffer
+11. Circuit breakers (`opossum`) wrap Redis and Postgres operations to fail fast during outages
+12. If presence check shows zero connections for target user, event written to fallback queue (`pending_notifications` table)
 
 ### 2.3 Disconnect / reconnect flow
 
-1. On disconnect (clean or timeout via missed heartbeats), server removes connection from local registry, decrements Redis presence counter
-2. If presence count hits zero, mark user offline (with a short grace period/debounce to avoid flapping on quick reconnects)
-3. On reconnect, client resumes with last-known event ID per channel → backfill from Postgres, then resubscribes live
+1. On disconnect (clean close, timeout via missed heartbeats, or server shutdown):
+   - Server removes connection from registry
+   - Clears topic subscriptions from Redis consensus set
+   - Decrements Redis presence counter
+   - If count hits zero, mark user offline, publish presence change
+2. On reconnect:
+   - Client sends `{ "type": "auth", token, lastEventId }`
+   - Server verifies JWT, registers in registry, refreshes presence TTL
+   - Server queries Postgres: `SELECT * FROM events WHERE channel = $1 AND event_id > $2 ORDER BY event_id ASC LIMIT $3`
+   - Returns missed events with `type: "backfill"` (10ms spacing to avoid burst)
+   - Sends `type: "backfill_complete"` with `truncated` flag if window exceeded
+   - Client can request older events via admin/history endpoint (not yet implemented)
+   - Server subscribes to live Redis channels, resumes delivery
 
-## 3. Folder & File Structure
+## 3. Module Map
 
 ```
-pulse/
-├── src/
-│   ├── ws/
-│   │   ├── server.ts              # WS server bootstrap, upgrade handling
-│   │   ├── connection.ts          # Connection class: id, userId, socket, outbound buffer
-│   │   ├── registry.ts            # In-memory connection registry (userId -> connections)
-│   │   ├── heartbeat.ts           # Ping/pong, stale connection cleanup
-│   │   └── backpressure.ts        # Bounded outbound buffer + drop policy
-│   │
-│   ├── fanout/
-│   │   ├── publisher.ts           # Publishes events to Redis
-│   │   ├── subscriber.ts          # Subscribes to Redis channels, routes to local registry
-│   │   └── channels.ts            # Channel naming conventions, topic vs user-channel logic
-│   │
-│   ├── events/
-│   │   ├── event.model.ts         # Event shape, ID generation (per-channel monotonic)
-│   │   ├── event.store.ts         # Postgres-backed event log (write + bounded backfill read)
-│   │   └── backfill.ts            # Reconnect backfill logic
-│   │
-│   ├── presence/
-│   │   ├── presence.service.ts    # Redis-backed online/offline + connection count
-│   │   └── presence.api.ts        # Internal API to query presence
-│   │
-│   ├── fallback/
-│   │   ├── fallback.queue.ts      # Zero-connection event handling
-│   │   └── channels/
-│   │       └── email.stub.ts      # Stub fallback channel implementation
-│   │
-│   ├── api/
-│   │   ├── publish.route.ts       # POST /events (public-facing internal API)
-│   │   ├── presence.route.ts      # GET /presence/:userId
-│   │   └── admin.route.ts         # Debug endpoint: live connection map (nice-to-have)
-│   │
-│   ├── auth/
-│   │   └── jwt.middleware.ts      # Connection-time JWT verification
-│   │
-│   ├── metrics/
-│   │   └── prometheus.ts          # prom-client setup: connections, events/sec, latency, drops
-│   │
-│   ├── config/
-│   │   └── index.ts               # Env-driven config (Redis URL, Postgres URL, buffer limits, etc.)
-│   │
-│   └── index.ts                   # App entrypoint
+src/
+├── index.ts                     # Entrypoint: HTTP + WS server, graceful shutdown
+├── config/
+│   └── index.ts                 # Env-driven config, fail-closed required vars
+├── logger.ts                    # Pino logger with child bindings
+├── types.ts                     # Event, ConnectionLike, FallbackNotification
+├── types/
+│   ├── opossum.d.ts             # Circuit breaker type declarations
+│   └── nats-kafka.d.ts          # NATS/Kafka transport type declarations
 │
-├── test/
-│   ├── unit/                      # registry, backpressure, backfill logic in isolation
-│   └── integration/                # multi-instance fan-out tests (spin up 2 instances + Redis)
+├── api/
+│   ├── publish.route.ts         # POST /events with rate limiting + API key auth
+│   ├── presence.api.ts          # GET /presence/:userId
+│   ├── admin.route.ts           # GET /admin/instances, GET /admin/metrics
+│   └── rate-limit.ts            # Redis-backed sliding window with hierarchical limits
 │
-├── load-test/
-│   └── k6/                        # connection-scale test, publish-throughput test, chaos test
+├── ws/
+│   ├── server.ts                # WS upgrade, auth, graceful disconnect
+│   ├── connection.ts            # Connection class: buffer, heartbeat, channels
+│   ├── registry.ts              # In-memory connection registry (userId -> Set<Connection>)
+│   ├── heartbeat.ts             # Global heartbeat checker for stale connections
+│   └── backpressure-signaling.ts # Adaptive backpressure: throttle/buffer_full signals
 │
-├── docker-compose.yml             # gateway instance(s), Redis, Postgres, Prometheus, Grafana
-├── Dockerfile
-└── docs/
-    ├── PRD.md
-    ├── architecture.md
-    ├── rules.md
-    ├── phases.md
-    └── design.md
+├── fanout/
+│   ├── channels.ts              # Redis client, channel naming helpers
+│   ├── redis-cluster.ts         # Redis Cluster mode support
+│   ├── redis-tls.ts             # Redis TLS client factory
+│   ├── publisher.ts             # Publishes to Redis with pipeline, metrics
+│   ├── subscriber.ts            # Redis subscriber, routes to local registry
+│   └── transport.ts             # Abstraction: Redis / NATS / Kafka backends
+│
+├── events/
+│   ├── event.model.ts           # Event shape, createEvent factory
+│   ├── event.store.ts           # Postgres pool, init schema, insert, backfill query
+│   ├── backfill.ts              # Backfill logic with truncation signaling
+│   ├── read-replica.ts          # Optional read replica pool for backfill
+│   └── schema-registry.ts       # Zod-based per-channel schema validation with versioning
+│
+├── presence/
+│   ├── presence.service.ts      # Redis presence: setUserOnline/Offline, refresh, query
+│   └── consensus.ts             # Redis-backed topic subscription consensus
+│
+├── fallback/
+│   └── fallback.queue.ts        # pending_notifications table, DLQ operations
+│
+├── auth/
+│   ├── permissions.ts           # JWT scoped channel permissions
+│   └── jwt-revocation.ts        # Redis-backed token revocation list
+│
+├── security/
+│   └── event-signing.ts         # HMAC-SHA256 event signing with key rotation
+│
+├── serialization/
+│   ├── msgpack.ts               # Optional msgpack serialization
+│   └── protobuf.ts              # Optional protobuf serialization
+│
+├── metrics/
+│   └── prometheus.ts             # prom-client metrics: connections, events, latency, drops
+│
+├── resilience/
+│   └── circuit-breaker.ts        # opossum circuit breakers for Redis and Postgres
+│
+├── dedup/
+│   └── bloom-filter.ts           # Redis Bloom filter for duplicate event detection
+│
+├── audit/
+│   └── audit.log.ts              # audit_log table for admin actions
+│
+├── admin/
+│   └── admin-ws.ts               # Real-time admin WebSocket with diff snapshots
+│
+├── observability/
+│   └── tracing.ts                # OpenTelemetry tracing with WS instrumentation
+│
+├── middleware/
+│   └── correlation-id.ts         # Correlation ID middleware for HTTP requests
+│
+├── cli/
+│   └── replay.ts                 # pulse-replay CLI for event replay
+│
+└── packages/
+    └── pulse-client/             # TypeScript SDK for consumers
+        └── src/
+            ├── client.ts         # PulseClient with auto-reconnect and backfill
+            ├── index.ts          # Public exports
+            └── types.ts          # ConnectionState, BackpressureSignal, AdminSnapshot
 ```
 
-## 4. Tech Stack
+## 4. Key Algorithms
+
+### 4.1 Per-channel sequence generation
+
+```
+getNextEventSeq(channel):
+  key = events:seq:{channel}
+  return Redis Lua EVAL:
+    local seq = redis.call('INCR', key)
+    return seq
+```
+
+Atomic INCR inside Lua eliminates round-trip gap. Per-channel keys avoid global hot spot.
+
+### 4.2 Hierarchical rate limiting
+
+```
+rateLimit(request):
+  keys = [
+    ratelimit:{ip},
+    ratelimit:channel:{channel},
+    ratelimit:user:{targetUserId}
+  ]
+  return Redis Lua EVAL(keys, limits):
+    for each key:
+      HMGET count, resetAt
+      if expired: reset to 0
+      if count >= limit: return 0
+      increment count, set EXPIRE
+    return 1 (allowed)
+```
+
+Single Lua script ensures all three limits are checked atomically. Response headers reveal which limit was hit via `X-RateLimit-Limit`.
+
+### 4.3 O(1) topic fan-out
+
+```
+Old: O(S × C × U)
+  for each subscriber:
+    for each user's connections:
+      for each connection:
+        if match: send
+
+New: O(S × C)
+  topicSubscribers: Map<channel, Set<connectionId>>
+  registry: Map<userId, Set<Connection>>
+  registry.byConnectionId: Map<connectionId, Connection>
+
+  for each connectionId in topicSubscribers[channel]:
+    conn = registry.byConnectionId.get(connectionId)
+    if conn: conn.send(event)
+```
+
+### 4.4 Backpressure buffer
+
+```
+send(event):
+  if socket.readyState === OPEN:
+    socket.send(event)
+    return true
+  
+  if bufferLength >= BUFFER_LIMIT:
+    bufferHead++  // O(1) drop oldest
+    eventsDropped.inc()
+  
+  buffer.push(event)
+  return false
+```
+
+Head pointer advancement avoids `Array.shift()` O(n) re-indexing.
+
+## 5. Data Stores
+
+### 5.1 PostgreSQL
+
+**Tables:**
+- `events` — durable event log with `channel`, `event_id`, `payload` (JSONB), `created_at`, `target_user_id`
+- `pending_notifications` — fallback queue with `user_id`, `event_id`, `payload`, `status`, `retry_count`, `last_error`
+- `audit_log` — admin action audit trail with `actor`, `action`, `resource`, `details`, `ip_address`, `user_agent`
+
+**Indexes:**
+- `idx_events_channel_event_id` — backfill queries
+- `idx_events_channel_created_at` — time-range scans
+- `idx_pending_user_status` — fallback queue lookups
+- `idx_audit_actor_action` — audit log queries
+
+### 5.2 Redis
+
+**Keys:**
+- `events:seq:{channel}` — per-channel monotonic sequence
+- `ratelimit:{ip}` / `ratelimit:channel:{channel}` / `ratelimit:user:{userId}` — rate limit counters
+- `presence:{userId}` — presence count with TTL
+- `events:bloom` — Bloom filter for duplicate detection
+- `topic:subscribers:{channel}` — Redis Set of connection IDs for consensus
+- `jwt:revoked:{jti}` — revoked token TTL keys
+
+**Pub/Sub channels:**
+- `pulse:all` — fan-out bus for all user-targeted events
+- `user:{userId}` — direct user channel
+- `topic:{topic}` — topic-based pub/sub
+
+## 6. Tech Stack
 
 | Layer             | Choice                                                                            | Why                                                                                                                                                                                                     |
 | ----------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Language          | TypeScript / Node.js                                                              | Consistency with your other backend projects, strong async I/O fit for WS workloads                                                                                                                     |
-| WebSocket library | `ws` (raw)                                                                        | Avoid `socket.io` — it hides the exact mechanics (rooms, adapters) you're trying to prove you understand. Raw `ws` forces you to build the registry/fan-out yourself, which is the point of the project |
-| Fan-out / pub-sub | Redis (`ioredis`)                                                                 | Simple, well-understood pub/sub primitive; also reused for presence state (TTL-based keys)                                                                                                              |
-| Durable event log | PostgreSQL                                                                        | Ordered, queryable, bounded-retention log for backfill; also home for the fallback queue table                                                                                                          |
-| Metrics           | `prom-client` + Prometheus + Grafana                                              | Same observability stack as your gateway project — reuse the pattern, don't reinvent                                                                                                                    |
-| Load testing      | k6 (with a WebSocket-capable script, `xk6-websockets` if needed)                  | Consistency with QueueFlow/Gateway load-testing approach                                                                                                                                                |
-| Auth              | `jsonwebtoken` for verification only (issuance can be stubbed/mocked)             | Keep auth scope small — this project isn't about building an auth server                                                                                                                                |
-| Containerization  | Docker Compose, multi-instance (at least 2 WS server replicas + Redis + Postgres) | Needed to actually prove NFR1 (horizontal scaling) — can't demo cross-instance fan-out with just one instance                                                                                           |
+| Language          | TypeScript / Node.js                                                              | Strong async I/O fit for WS workloads                                                                                                                                                                  |
+| WebSocket library | `ws` (raw)                                                                        | Build registry/fan-out yourself — that's the point of the project                                                                                                                                      |
+| Fan-out / pub-sub | Redis (`ioredis`) + Cluster/TLS support                                           | Simple pub/sub primitive; also reused for presence, rate limiting, bloom filter, consensus                                                                                                              |
+| Durable event log | PostgreSQL + optional read replica                                                | Ordered, queryable, bounded-retention log for backfill; also home for fallback queue and audit log                                                                                                      |
+| Metrics           | `prom-client` + Prometheus + Grafana                                              | Standard observability stack                                                                                                                                                                            |
+| Auth              | `jsonwebtoken` + scoped permissions + revocation list                             | Keep auth scope small; channel-level access control                                                                                                                                                     |
+| Resilience        | `opossum` circuit breakers                                                        | Fail fast during dependency outages, prevent cascade failures                                                                                                                                          |
+| Serialization     | JSON (default) + msgpack + protobuf (optional)                                   | Zero-copy serialization for smaller payloads                                                                                                                                                            |
+| Observability     | OpenTelemetry (optional) + correlation IDs                                       | Distributed tracing across HTTP, Redis, and WebSocket                                                                                                                                                   |
+| Containerization  | Docker Compose, multi-instance + production Dockerfile                            | Prove horizontal scaling; production-ready image                                                                                                                                                        |
 
-## 5. Why raw `ws` over `socket.io`, explicitly
+## 7. Production Readiness Checklist
 
-This is worth writing into your README verbatim-ish: `socket.io` bundles rooms, adapters, and reconnection logic that would otherwise _be_ the project. Using it would mean demoing a library's design instead of your own. Raw `ws` + hand-built registry/fan-out is slower to build but is the actual thing an interviewer wants to hear you explain.
+- [x] Circuit breakers for external dependencies
+- [x] Graceful shutdown with connection drain
+- [x] Health checks with dependency verification
+- [x] Rate limiting (global + per-channel + per-user)
+- [x] Authentication + authorization
+- [x] Audit logging
+- [x] TLS support (Redis + PostgreSQL)
+- [x] Connection pooling with warmup
+- [x] Backpressure with bounded buffers
+- [x] Reconnection with backfill
+- [x] Prometheus metrics + Grafana dashboards
+- [x] Load tests (connection ramp, publish throughput, chaos)
+- [x] CI pipeline (GitHub Actions)
+- [x] Multi-stage Dockerfile with non-root user
+- [x] Structured logging with correlation IDs
+- [x] Event signing with key rotation
+- [x] Schema validation with versioning
+- [x] Bloom filter for deduplication
+- [x] Dead-letter queue for fallbacks
+- [x] Transport abstraction (Redis/NATS/Kafka)
+- [x] TypeScript client SDK
